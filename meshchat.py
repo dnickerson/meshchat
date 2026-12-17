@@ -1,0 +1,4158 @@
+#!/home/dana/.local/share/meshcore-cli/bin/python
+"""meshchat - a terminal chat client for a MeshCore companion over Bluetooth.
+
+Usage:  meshchat [BLE address or name] [--pin PIN] [--scan] [--log FILE | --no-log]
+                 [--voice-test]
+
+A companion that isn't paired yet is paired first: meshchat asks for the PIN on its
+screen (or give it with --pin).
+
+Type a message and press Enter to send it to the current chat. Tab completes
+commands and names. Partial names work everywhere (e.g. /to jer).
+
+Chatting
+  /to <name>         chat privately with a contact
+  /ch <n|name>       chat on a channel (e.g. /ch 0  or  /ch tree)
+  /room <name> [password]
+                     log in to a room server and post there; posts are kept for
+                     members who are offline. The password is saved once it works.
+  /back              go back to the last person who messaged you, or the previous chat
+  /history [n]       recent lines of the current chat from the chat log
+  /refresh  (/r)     collect messages waiting on the companion
+  /retries [d] [f]   delivery attempts for private messages: d along the saved route,
+                     then f by flood (default 4 3; saved)
+  /. or /voice       speak a message (stops when you pause, or press Enter); the words
+                     go in the input line to check and send. /voice auto on|off sends
+                     them right away. (Ctrl+Space / F2 too, if your keyboard allows.)
+
+Contacts
+  /contacts          list contacts                 /channels   list channels
+  /manage <name> [action]
+                     everything about a contact: type, position and distance, last
+                     advert, hops away, routes, public key. Actions: ping, telemetry,
+                     share, export (contact card), reset (forget route), remove
+  /info <name>       the details part of /manage
+  /heard [name]      contacts by when they were last heard
+  /add [name|key]    list or add pending contacts (when auto-add is off)
+  /remove <name>     remove a contact from the companion
+
+Mesh and routes
+  /ping <name>       round trip time, and the route there and back
+  /discover          which REPEATERS are in direct range right now, and how well each
+                     hears you (only repeaters answer; use /ping for rooms and people)
+  /trace [target]    trace a route (contact or hop1,hop2,...) with the signal per hop
+  /path [name] [...] show or set a contact's route (hops | direct | flood | best)
+  /bestpath [name]   try candidate routes, compare them, and offer to keep the best
+  /flood             forget the route to the current contact (next message floods)
+  /analyze [name]    mesh report: activity, problems, routing (no radio traffic)
+  /showadverts [all|new|off]
+                     which adverts FROM OTHER nodes to show as they arrive (saved)
+
+Repeaters and rooms
+  /health [name]     battery, uptime, noise, signal and queue of every repeater
+                     and room heard this week (or just the one named)
+  /report [room]     check them all, then post a short mesh health report to TTRoom
+                     (or the room named); shows it first and asks before posting
+  /trend [name]      battery trend from saved checks: drain per hour at night,
+                     charge per hour by day, net per day, days left (no name: all)
+  /trend [name] post [room]   ...and post it to TTRoom (asks first)
+  /map [all]         repeaters and rooms on a map in your browser, with who-hears-whom
+                     links (from /neighbors) and walk-test points (all: companions too)
+  /bat <name>        battery of a repeater (or every match, e.g. /bat tt)
+  /telemetry [name]  battery, temperature, position and sensors of a node (no name:
+                     this companion)
+  /neighbors <name>  which repeaters a repeater hears directly, with signal quality
+                     (repeaters only; room servers don't keep this list)
+  /admin <name> [password]
+                     the repeater's own command line (get tx, clock sync, advert ...);
+                     the password is saved once it works. /done to leave.
+
+This companion
+  /companion         its settings: radio, power, battery, clock, channels ...
+  /companion key     show its private key (asks first; keep it secret)
+  /companion agc [seconds]
+                     how often the radio resets its automatic gain control, so a
+                     loud nearby signal can't leave it "deaf" (0 = never)
+  /companion rxgain [on|off]
+                     receive boost (helps a "deaf" radio hear weak signals; on is
+                     the firmware default; needs companion firmware v1.14 or newer)
+  /location [<lat> <lon> | off | share on|off]
+                     its position (needed for distances; private unless shared)
+  /advert [flood]    announce yourself: to radios in direct range, or "flood" for the
+                     whole mesh (e.g. after a name change)
+  /notify [all|dm|off] [sound on|off]
+                     desktop pop-ups: dm (default) = private messages, room posts and
+                     channel mentions of you; all = every message; off (saved)
+
+Walk-test bot (leave meshchat running at home, walk with another companion)
+  /bot on <contact>  auto-reply to that contact's messages with how they were heard:
+                     SNR, RSSI, hops, route back, distance (if it shares position).
+                     They text: anything = signal test, "stats" = their summary,
+                     "ping" = round-trip time, "trace" = signal at each repeater
+                     on the way, "help" = this list. The setting is saved.
+  /bot off | add <contact> | remove <contact> | stats
+                     Every test is also saved to walktest.csv (for a coverage map).
+
+  /update            install the newest meshchat from GitHub (checked once a day at
+                     start; /update check off stops that)     /version  this version
+  /help              this help                     /quit       exit (or Ctrl+D)
+
+Files: a chat log of every message (change with --log, or --no-log); settings, saved
+passwords (readable only by you) and input history in ~/.config/meshchat/.
+With no address given, meshchat finds a nearby companion and remembers it.
+"""
+
+import argparse
+import asyncio
+import csv
+import builtins
+from html import escape
+import json
+import math
+import os
+import random
+import shutil
+import re
+import sys
+import time
+
+from meshcore import MeshCore, EventType
+from prompt_toolkit import PromptSession
+from prompt_toolkit.application.current import get_app
+from prompt_toolkit.completion import Completer, Completion
+from prompt_toolkit.formatted_text import HTML
+from prompt_toolkit.history import FileHistory
+from prompt_toolkit.patch_stdout import patch_stdout
+
+DEFAULT_ADDRESS = ""   # built-in companion address (empty: use the saved or scanned one)
+MAX_BYTES = 150                         # MeshCore text messages are limited to about this
+
+
+def fit(text, limit=MAX_BYTES):
+    """Cut text to what one radio message holds (bytes, without splitting a character)."""
+    return text.encode()[:limit].decode(errors="ignore")
+VERSION = "1.0.0"                       # set by package/release.sh
+UPDATE_REPO = "dnickerson/meshchat"     # GitHub repository whose releases /update installs
+FROZEN = getattr(sys, "frozen", False)   # True when running as a packaged single-file program
+if FROZEN:
+    DEFAULT_LOG_FILE = os.path.expanduser("~/.local/share/meshchat/chat.log")
+else:
+    # realpath: when started through a symlink (~/.local/bin/meshchat), log next to the real file
+    DEFAULT_LOG_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "chat.log")
+CONFIG_DIR = os.path.expanduser("~/.config/meshchat")
+PASSWORD_FILE = os.path.join(CONFIG_DIR, "passwords.json")
+SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
+HISTORY_FILE = os.path.join(CONFIG_DIR, "history")
+DEFAULT_RETRIES = {"direct": 4, "flood": 3}   # attempts along a saved path, then by flood
+
+# ANSI colors
+DIM, BOLD, CYAN, GREEN, YELLOW, RED, MAGENTA, BLUE, RESET = (
+    "\033[2m", "\033[1m", "\033[36m", "\033[32m", "\033[33m", "\033[31m", "\033[35m",
+    "\033[34m", "\033[0m")
+
+CONTACT_TYPES = {1: "chat", 2: "repeater", 3: "room", 4: "sensor"}
+TXT_CLI_DATA = 1                        # message type a repeater uses for command-line replies
+MAX_CHANNELS = 40
+ADMIN_REPLY_TIMEOUT = 8.0
+TRACE_DEFAULT_TIMEOUT = 7.5
+TRACE_PROBE_GAP = 0.25
+
+COMMANDS = ["/to", "/ch", "/back", "/contacts", "/channels", "/flood", "/retries",
+            "/refresh", "/history", "/showadverts", "/heard", "/info", "/analyze",
+            "/trace", "/bestpath", "/path",
+            "/add", "/remove", "/bat", "/health", "/admin", "/room", "/done",
+            "/manage", "/ping", "/telemetry", "/location", "/neighbors", "/discover",
+            "/advert", "/notify", "/bot", "/report", "/trend", "/map", "/companion", "/voice", "/update", "/version", "/help", "/quit"]
+CONTACT_ARG_CMDS = {"/manage", "/ping", "/telemetry", "/to", "/heard", "/info", "/remove", "/trace", "/bestpath", "/path"}
+REPEATER_ARG_CMDS = {"/bat", "/health", "/admin", "/room", "/neighbors"}  # complete repeater/room names
+ADMIN_COMMANDS = [
+    "ver", "clock", "clock sync", "advert", "neighbors", "gps", "gps off", "gps setloc",
+    "get tx", "get radio", "get repeat", "get advert.interval", "get flood.advert.interval",
+    "get agc.reset.interval", "get radio.rxgain", "get lat", "get lon",
+    "set tx ", "set repeat ", "tempradio ", "reboot",
+]
+
+
+def stamp(ts=None):
+    now = time.time()
+    if ts and (now - 30 * 86400) <= ts <= (now + 3600):
+        return time.strftime("%H:%M", time.localtime(ts))
+    return time.strftime("%H:%M", time.localtime(now))
+
+
+_SGR = re.compile(r"\x1b\[[0-9;]*m")                       # colours meshchat itself uses
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")    # everything else a terminal obeys
+
+
+def clean_text(s):
+    """Remove control characters (escape sequences etc.) from text that came off the mesh."""
+    return _CONTROL.sub("", s) if isinstance(s, str) else s
+
+
+def print(*args, **kwargs):
+    """print() that keeps meshchat's own colours but drops any other control sequence, so
+    names and messages from the mesh can't move the cursor, retitle the window, etc."""
+    out = []
+    for a in args:
+        if isinstance(a, str):
+            parts = _SGR.split(a)
+            codes = _SGR.findall(a)
+            a = "".join(clean_text(p) + (codes[i] if i < len(codes) else "") for i, p in enumerate(parts))
+        out.append(a)
+    builtins.print(*out, **kwargs)
+
+
+def log(direction, chat, who, text, log_file=DEFAULT_LOG_FILE):
+    """Append one plain-text line to the chat log in local chronological order."""
+    if not log_file:
+        return
+    when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(log_file)), exist_ok=True)
+        fd = os.open(log_file, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(f"{when}  {direction:<4} {chat:<18} {who}: {clean_text(text)}\n")
+    except OSError:
+        pass
+
+
+def info(text):
+    print(f"{DIM}{stamp()}{RESET} {YELLOW}* {text}{RESET}")
+
+
+def bearing_text(lat1, lon1, lat2, lon2):
+    """Compass bearing (degrees and cardinal) from (lat1, lon1) to (lat2, lon2)."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    deg = (math.degrees(math.atan2(y, x)) + 360) % 360
+    dirs = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+    cardinal = dirs[round(deg / 45) % 8]
+    return f"{deg:.0f}° {cardinal}"
+
+
+def load_passwords():
+    try:
+        with open(PASSWORD_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(settings):
+    os.makedirs(os.path.dirname(SETTINGS_FILE), mode=0o700, exist_ok=True)
+    with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+        json.dump(settings, f, indent=2)
+
+
+def save_passwords(pw):
+    os.makedirs(os.path.dirname(PASSWORD_FILE), mode=0o700, exist_ok=True)
+    fd = os.open(PASSWORD_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(pw, f, indent=2)
+
+
+def battery_pct(mv):
+    """Rough single-cell Li-ion state of charge from voltage (resting, no load)."""
+    curve = [(4200, 100), (4100, 90), (4000, 80), (3900, 65), (3800, 50),
+             (3700, 35), (3600, 20), (3500, 10), (3400, 5), (3300, 0)]
+    if mv >= curve[0][0]:
+        return 100
+    for (v_hi, p_hi), (v_lo, p_lo) in zip(curve, curve[1:]):
+        if mv >= v_lo:
+            return round(p_lo + (p_hi - p_lo) * (mv - v_lo) / (v_hi - v_lo))
+    return 0
+
+
+def bat_text(mv):
+    pct = battery_pct(mv)
+    color = GREEN if pct >= 50 else (YELLOW if pct >= 20 else RED)
+    return f"{color}{mv / 1000:.2f} V ~{pct}%{RESET}"
+
+
+def uptime_text(secs):
+    d, rem = divmod(int(secs), 86400)
+    h, rem = divmod(rem, 3600)
+    return f"{d}d {h}h" if d else f"{h}h {rem // 60}m"
+
+
+class SafeFileHistory(FileHistory):
+    """Persistent command history that strips inline passwords from /admin and /room."""
+
+    def __init__(self, filename, chat):
+        os.makedirs(os.path.dirname(filename), mode=0o700, exist_ok=True)
+        os.close(os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600))
+        os.chmod(filename, 0o600)
+        super().__init__(filename)
+        self.chat = chat
+
+    def append_string(self, string):
+        if self.chat.asking:            # answers to passwords and y/N questions aren't history
+            return
+        stripped = string.strip()
+        if self.chat.admin_key is not None and "password" in stripped.lower():
+            return                      # e.g. "password <new>" or "set guest.password ..."
+        if stripped.startswith(("/admin ", "/room ")):
+            cmd, _, arg = stripped.partition(" ")
+            is_room = cmd == "/room"
+            name, pw = self.chat.split_name_password(arg.strip(), room_only=is_room)
+            if pw is not None:
+                string = f"{cmd} {name}"
+        super().append_string(string)
+
+
+class ChatCompleter(Completer):
+    """Tab completion for commands, contact names, channel names, and admin commands."""
+
+    def __init__(self, chat):
+        self.chat = chat
+
+    def get_completions(self, document, complete_event):
+        text = document.text_before_cursor
+        if self.chat.admin_contact() is not None and not text.startswith("/"):
+            low = text.lower()
+            for acmd in ADMIN_COMMANDS:
+                if acmd.startswith(low):
+                    yield Completion(acmd, start_position=-len(text), display=acmd.strip())
+            return
+        if text.startswith("/") and " " not in text:
+            for cmd in COMMANDS:
+                if cmd.startswith(text):
+                    yield Completion(cmd + " ", start_position=-len(text), display=cmd)
+            return
+        cmd, _, arg = text.partition(" ")
+        arg_l = arg.lower()
+        if cmd == "/ch":
+            for idx, name in self.chat.channels.items():
+                if name.lower().lstrip("#").startswith(arg_l.lstrip("#")) or str(idx) == arg:
+                    yield Completion(name, start_position=-len(arg), display=f"{idx}: {name}")
+        elif cmd == "/notify":
+            for opt in ("all", "dm", "off", "sound on", "sound off"):
+                if opt.startswith(arg_l):
+                    yield Completion(opt, start_position=-len(arg), display=opt)
+        elif cmd in ("/showadverts", "/adverts"):
+            for mode in ("all", "new", "off"):
+                if mode.startswith(arg_l):
+                    yield Completion(mode, start_position=-len(arg), display=mode)
+        elif cmd == "/add":
+            for key, c in getattr(self.chat.mc, "pending_contacts", {}).items():
+                name = c.get("adv_name", "")
+                if arg_l in name.lower() or arg_l in key.lower():
+                    yield Completion(name or key, start_position=-len(arg),
+                                     display=name or key[:12],
+                                     display_meta=CONTACT_TYPES.get(c.get("type"), ""))
+        elif cmd in CONTACT_ARG_CMDS or cmd in REPEATER_ARG_CMDS:
+            if cmd == "/path" and " " in arg:
+                _, _, rest = arg.rpartition(" ")
+                rest_l = rest.lower()
+                for opt in ("direct", "flood", "best"):
+                    if opt.startswith(rest_l):
+                        yield Completion(opt, start_position=-len(rest), display=opt)
+                for c in sorted(self.chat.mc.contacts.values(), key=lambda c: c["adv_name"].lower()):
+                    if c.get("type") not in (2, 3):
+                        continue
+                    name = c["adv_name"]
+                    if rest_l in name.lower():
+                        yield Completion(name, start_position=-len(rest), display=name,
+                                         display_meta=CONTACT_TYPES.get(c.get("type"), ""))
+                return
+            for c in sorted(self.chat.mc.contacts.values(), key=lambda c: c["adv_name"].lower()):
+                if cmd in REPEATER_ARG_CMDS and c.get("type") not in (2, 3):
+                    continue
+                if cmd == "/room" and c.get("type") != 3:
+                    continue
+                name = c["adv_name"]
+                if arg_l in name.lower():
+                    yield Completion(name, start_position=-len(arg), display=name,
+                                     display_meta=CONTACT_TYPES.get(c.get("type"), ""))
+
+
+VOICE_MODEL = "base.en"     # offline Whisper model; downloaded (~145 MB) on first use
+VOICE_RATE = 16000
+VOICE_CHUNK = 0.1           # seconds per level check
+VOICE_SILENCE = 0.8         # stop after this much quiet once speech has started
+VOICE_NO_SPEECH = 6.0       # give up if nothing is said for this long
+VOICE_MAX = 20.0            # never record longer than this
+
+
+def recorder_command():
+    """A command that writes 16 kHz mono 16-bit raw audio from the default microphone to stdout."""
+    import shutil
+    if shutil.which("parecord"):
+        return ["parecord", "--raw", "--format=s16le", f"--rate={VOICE_RATE}", "--channels=1",
+                "--latency-msec=50"]
+    if shutil.which("arecord"):
+        return ["arecord", "-q", "-f", "S16_LE", "-r", str(VOICE_RATE), "-c", "1", "-t", "raw"]
+    return None
+
+
+class Voice:
+    """Push-to-talk speech recognition, entirely offline (faster-whisper)."""
+
+    def __init__(self):
+        self.model = None
+        self.state = None            # None, "loading", "listening", "transcribing"
+        self.stop_event = None
+        self.level = 0.0
+        self.last_timing = None      # (seconds of audio, seconds to recognize)
+        self.lock = asyncio.Lock()
+
+    async def load(self, quiet=False):
+        async with self.lock:
+            return await self._load(quiet)
+
+    async def _load(self, quiet):
+        if self.model is not None:
+            return True
+        try:
+            from faster_whisper import WhisperModel
+        except ImportError:
+            if quiet:
+                return False
+            if FROZEN:
+                info(f"{RED}voice recognition isn't included in this build of meshchat")
+            else:
+                info(f"{RED}voice needs faster-whisper; install it with: "
+                     f"{sys.executable} -m pip install faster-whisper")
+            return False
+        self.state = "loading"
+        if not quiet:
+            info(f"loading voice model ({VOICE_MODEL}); the first time this downloads about 145 MB...")
+        try:
+            self.model = await asyncio.to_thread(
+                WhisperModel, VOICE_MODEL, device="cpu", compute_type="int8")
+        except Exception as e:
+            if not quiet:
+                info(f"{RED}could not load the voice model: {e}")
+            return False
+        finally:
+            self.state = None
+        return True
+
+    async def record(self, on_update):
+        """Record until the speaker pauses (or stop() is called).
+
+        Returns raw audio trimmed to just after the last speech, b"" if nothing was
+        said, or None if recording failed."""
+        import numpy as np
+        cmd = recorder_command()
+        if cmd is None:
+            info(f"{RED}no recorder found (need parecord or arecord)")
+            return None
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        chunk_bytes = int(VOICE_RATE * VOICE_CHUNK) * 2
+        audio, calib = bytearray(), []
+        noise = None            # background level, keeps adapting until speech starts
+        peak = 0.0              # recent speech loudness (slowly decays)
+        heard, quiet, speech_end, elapsed = False, 0.0, 0, 0.0
+        self.state, self.stop_event = "listening", asyncio.Event()
+        try:
+            while elapsed < VOICE_MAX and not self.stop_event.is_set():
+                try:
+                    data = await asyncio.wait_for(proc.stdout.readexactly(chunk_bytes), 2)
+                except (asyncio.IncompleteReadError, asyncio.TimeoutError):
+                    info(f"{RED}the microphone stopped sending audio")
+                    break
+                audio += data
+                elapsed += VOICE_CHUNK
+                rms = float(np.sqrt(np.mean(np.frombuffer(data, np.int16).astype(np.float32) ** 2)))
+                if noise is None:                        # first 0.2 s: background level
+                    calib.append(rms)
+                    if len(calib) >= 2:
+                        noise = sum(calib) / len(calib)
+                    continue
+                if not heard:
+                    start = max(3 * noise, 300)
+                    self.level = min(1.0, rms / (start * 4))
+                    if rms > start:
+                        heard, peak, speech_end = True, rms, len(audio)
+                    else:
+                        noise = 0.9 * noise + 0.1 * rms   # follow fans, hum, etc.
+                        if elapsed >= VOICE_NO_SPEECH:
+                            break
+                else:
+                    peak = max(peak * 0.97, rms)
+                    end = max(2 * noise, 0.2 * peak, 250)  # well below your voice, above the room
+                    self.level = min(1.0, rms / (peak * 1.2))
+                    if rms > end:
+                        quiet, speech_end = 0.0, len(audio)
+                    else:
+                        quiet += VOICE_CHUNK
+                        if quiet >= VOICE_SILENCE:
+                            break
+                on_update()
+        finally:
+            if proc.returncode is None:
+                proc.terminate()
+            await proc.wait()
+            self.state, self.level = None, 0.0
+            on_update()
+        if not heard:
+            return b""
+        keep = speech_end + int(VOICE_RATE * 0.3) * 2   # a little tail so last words aren't cut
+        return bytes(audio[:keep])
+
+    async def transcribe(self, audio, hint=""):
+        import numpy as np
+        samples = np.frombuffer(audio, np.int16).astype(np.float32) / 32768.0
+        self.state = "transcribing"
+
+        def run():
+            segments, _ = self.model.transcribe(
+                samples, language="en", beam_size=1, condition_on_previous_text=False,
+                without_timestamps=True,
+                initial_prompt=hint or None, vad_filter=False)
+            return " ".join(seg.text.strip() for seg in segments).strip()
+        try:
+            return await asyncio.to_thread(run)
+        finally:
+            self.state = None
+
+    def stop(self):
+        if self.stop_event is not None:
+            self.stop_event.set()
+
+
+# ---------- self-update (packaged copies only) ----------
+def version_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v)[:3]) or (0,)
+
+
+def http_get(url, dest=None, timeout=15):
+    """GET over HTTPS: the body as bytes, or saved to dest. Blocking; run in a thread."""
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": f"meshchat/{VERSION}",
+                                               "Accept": "application/octet-stream, application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        if dest is None:
+            return r.read()
+        with open(dest, "wb") as f:
+            shutil.copyfileobj(r, f, 1 << 20)
+    return None
+
+
+def latest_release():
+    """(version, {asset name: download url}) of the newest release, or raises."""
+    data = json.loads(http_get(f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest", timeout=8))
+    return data["tag_name"].lstrip("v"), {a["name"]: a["browser_download_url"] for a in data.get("assets", [])}
+
+
+def install_kind():
+    """'single' (one-file program), 'voice' (folder with the voice libraries) or 'source'."""
+    if not FROZEN:
+        return "source"
+    here = os.path.dirname(os.path.realpath(sys.executable))
+    return "voice" if os.path.isdir(os.path.join(here, "_internal")) else "single"
+
+
+def install_update(assets):
+    """Download, verify and install the new version over this one. Blocking; returns a message."""
+    import hashlib, tarfile, tempfile
+    kind = install_kind()
+    name = "meshchat-voice-linux-x86_64.tar.gz" if kind == "voice" else "meshchat-linux-x86_64.tar.gz"
+    if name not in assets or "SHA256SUMS" not in assets:
+        raise RuntimeError(f"the release has no {name}")
+    exe = os.path.realpath(sys.executable)
+    with tempfile.TemporaryDirectory(prefix="meshchat-update-", dir=os.path.dirname(os.path.dirname(exe))) as tmp:
+        tgz = os.path.join(tmp, name)
+        http_get(assets[name], tgz, timeout=60)
+        sums = http_get(assets["SHA256SUMS"]).decode()
+        want = next((ln.split()[0] for ln in sums.splitlines() if ln.strip().endswith(name)), None)
+        h = hashlib.sha256()
+        with open(tgz, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+        if not want or h.hexdigest() != want:
+            raise RuntimeError("the download is damaged (checksum mismatch); nothing was changed")
+        with tarfile.open(tgz) as t:
+            t.extractall(tmp, filter="data")
+        if kind == "single":
+            new = os.path.join(tmp, "meshchat", "meshchat")
+            os.chmod(new, 0o755)
+            staged = exe + ".new"
+            shutil.copy2(new, staged)
+            os.replace(staged, exe)                       # the running copy keeps working until exit
+        else:
+            app = os.path.dirname(exe)                    # ~/.local/share/meshchat-app
+            new = os.path.join(tmp, "meshchat-voice", "app")
+            old = app + ".old"
+            shutil.rmtree(old, ignore_errors=True)
+            staged = app + ".new"
+            shutil.rmtree(staged, ignore_errors=True)
+            shutil.copytree(new, staged, symlinks=True)
+            os.rename(app, old)
+            os.rename(staged, app)
+            shutil.rmtree(old, ignore_errors=True)
+    return name
+
+
+class Chat:
+    def __init__(self, mc, log_file=DEFAULT_LOG_FILE):
+        self.mc = mc
+        self.log_file = log_file
+        self.channels = {}      # idx -> name
+        self.target = None      # ("dm", public_key) or ("ch", idx)
+        self.prev_target = None
+        self.last_dm_key = None
+        self.unread = {}        # target -> unread count
+        self.admin_key = None   # public_key while in /admin mode
+        self.passwords = load_passwords()
+        self.settings = load_settings()
+        self.retries = {**DEFAULT_RETRIES, **self.settings.get("retries", {})}
+        self.adverts = self.settings.get("adverts", "all")
+        self.asking = False
+        self.notify_mode = self.settings.get("notify", "dm")      # all, dm, off
+        self.notify_sound = self.settings.get("notify_sound", True)
+        self.notify_batch = None
+        self.bot_on = self.settings.get("bot_on", False)          # walk-test auto-replies
+        self.bot_allow = set(self.settings.get("bot_allow", []))  # public keys it answers
+        self.bot_tests = []                                       # this session's results
+        self.bot_last = {}                                        # key -> time of last reply
+        self.voice = Voice()
+        self.voice_busy = False      # a voice recording is starting, running or being recognized
+        self.voice_auto = self.settings.get("voice_auto", False)
+        if self.adverts not in ("all", "new", "off"):
+            self.adverts = "all"
+        self.sessions = {}      # public_key -> {"admin": bool, "ts": float}
+        self.connected = getattr(mc, "is_connected", True)
+        self.prompt_session = None
+        self._dm_locks = {}     # public_key -> asyncio.Lock
+        self._bg_tasks = set()
+        self._admin_waiters = {}  # public_key -> list[asyncio.Future]
+
+    # ---------- state & helpers ----------
+    def dm_contact(self, key):
+        return self.mc.contacts.get(key) if key else None
+
+    def current_dm_contact(self):
+        if self.target and self.target[0] == "dm":
+            return self.dm_contact(self.target[1])
+        return None
+
+    def admin_contact(self):
+        return self.dm_contact(self.admin_key)
+
+    def invalidate_ui(self):
+        if self.prompt_session is not None:
+            try:
+                self.prompt_session.app.invalidate()
+            except Exception:
+                pass
+
+    def voice_hint(self):
+        """Names Whisper should expect, so callsigns and node names are spelled right."""
+        names = [c["adv_name"] for c in self.mc.contacts.values()] + list(self.channels.values())
+        return "MeshCore mesh radio chat. Names: " + ", ".join(names)[:600] + "."
+
+    def cmd_voice(self, arg):
+        words = arg.lower().split()
+        if words[:1] == ["auto"]:
+            if words[1:2] in (["on"], ["off"]):
+                self.voice_auto = words[1] == "on"
+                self.settings["voice_auto"] = self.voice_auto
+                save_settings(self.settings)
+            info("voice: " + ("sends what you say right away (never in admin sessions)"
+                              if self.voice_auto else
+                              "puts what you say in the input line; press Enter to send"))
+            return
+        if arg:
+            info("usage: /voice   or   /voice auto on|off")
+            return
+        self.voice_toggle()
+
+    def voice_toggle(self):
+        """Ctrl+Space, F2 or /voice: start listening, or stop a recording in progress."""
+        if self.voice.state == "listening":
+            self.voice.stop()
+        elif self.voice.state is None and not self.voice_busy:
+            self.voice_busy = True
+            self.spawn(self.voice_input())
+
+    async def voice_input(self):
+        self.voice_busy = True
+        try:
+            await self._voice_input()
+        finally:
+            self.voice_busy = False
+
+    async def _voice_input(self):
+        if not await self.voice.load():
+            return
+        audio = await self.voice.record(self.invalidate_ui)
+        if audio is None:
+            return
+        if len(audio) < VOICE_RATE * 2 * 0.3:
+            info("voice: didn't hear anything")
+            return
+        self.invalidate_ui()
+        t0 = time.monotonic()
+        text = await self.voice.transcribe(audio, self.voice_hint())
+        self.voice.last_timing = (len(audio) / (VOICE_RATE * 2), time.monotonic() - t0)
+        self.invalidate_ui()
+        if not text:
+            info("voice: couldn't make out any words")
+            return
+        auto = (self.voice_auto and self.admin_key is None and self.target is not None
+                and not text.startswith("/"))
+        if auto:
+            info(f"voice: {text}")
+            await self.handle(text)
+            return
+        buf = self.prompt_session.default_buffer if self.prompt_session else None
+        if buf is None:
+            info(f"voice: {text}")
+            return
+        sep = " " if buf.text and not buf.text.endswith(" ") else ""
+        buf.insert_text(sep + text)
+        self.invalidate_ui()
+
+    async def check_update(self, force=False):
+        """Say when a newer version is published (packaged copies; at most once a day)."""
+        if not force and (install_kind() == "source" or self.settings.get("update_check") is False
+                          or time.time() - self.settings.get("update_checked", 0) < 86400):
+            return None
+        try:
+            latest, assets = await asyncio.wait_for(asyncio.to_thread(latest_release), 12)
+        except Exception as e:
+            if force:
+                info(f"{YELLOW}couldn't check for updates: {e}")
+            return None
+        self.settings["update_checked"] = time.time()
+        save_settings(self.settings)
+        if version_tuple(latest) > version_tuple(VERSION):
+            info(f"{GREEN}meshchat {latest} is available (you have {VERSION}): type /update{RESET}")
+            return latest, assets
+        if force:
+            info(f"you have the newest version ({VERSION})")
+        return None
+
+    async def cmd_update(self, arg):
+        """/update [check on|off]: install the newest version from GitHub."""
+        words = arg.lower().split()
+        if words[:1] == ["check"] and words[1:2] in (["on"], ["off"]):
+            self.settings["update_check"] = words[1] == "on"
+            save_settings(self.settings)
+            info(f"daily update check {words[1]}")
+            return
+        if words:
+            info("usage: /update   or   /update check on|off")
+            return
+        info(f"meshchat {VERSION}; checking {UPDATE_REPO} for a newer version...")
+        if install_kind() == "source":
+            try:
+                latest, _ = await asyncio.wait_for(asyncio.to_thread(latest_release), 12)
+                info(f"newest published: {latest}. You run meshchat from source: update with git pull.")
+            except Exception as e:
+                info(f"{YELLOW}couldn't check: {e}")
+            return
+        found = await self.check_update(force=True)
+        if not found:
+            return
+        latest, assets = found
+        info(f"downloading meshchat {latest}" + (" (about 130 MB with voice)" if install_kind() == "voice"
+                                                 else " (about 15 MB)") + "...")
+        try:
+            await asyncio.to_thread(install_update, assets)
+        except Exception as e:
+            info(f"{RED}update failed: {e}{RESET}{YELLOW} (your current version is unchanged)")
+            return
+        info(f"{GREEN}meshchat {latest} installed. Quit (/quit) and start meshchat again to use it.{RESET}")
+
+    async def sync_clock(self):
+        """Set the companion's clock from this computer if it is off (as the phone app does)."""
+        try:
+            ev = await self.mc.commands.get_time()
+            dev = ev.payload.get("time", 0) if ev.type != EventType.ERROR else 0
+            if dev and abs(dev - time.time()) > 60:
+                r = await self.mc.commands.set_time(int(time.time()))
+                if r.type != EventType.ERROR:
+                    info(f"companion clock was off by {uptime_text(abs(dev - time.time()))}; set it")
+        except Exception:
+            pass
+
+    MANAGE_ACTIONS = ("ping", "telemetry", "share", "export", "reset", "remove")
+
+    def _contact_and_action(self, arg, actions):
+        """'<name with spaces> [action]' -> (contact, action or None)."""
+        c, rest = self.split_contact_and_rest(arg)
+        if c is not None:
+            return c, (rest.lower() or None)
+        words = arg.split()
+        action = None
+        if len(words) > 1 and words[-1].lower() in actions:
+            action, arg = words[-1].lower(), " ".join(words[:-1])
+        return self.find_contact(arg), action
+
+    async def cmd_manage(self, arg):
+        """Everything about one contact, plus actions on it."""
+        await self.mc.ensure_contacts(follow=True)
+        if not arg:
+            c = self.current_dm_contact() or self.admin_contact()
+            if not c:
+                info("usage: /manage <contact> [" + "|".join(self.MANAGE_ACTIONS) + "]")
+                return
+            action = None
+        else:
+            c, action = self._contact_and_action(arg, self.MANAGE_ACTIONS)
+            if not c:
+                return
+        if action is None:
+            await self.show_contact(c)
+            print(f"   {DIM}actions: /manage {c['adv_name']} ping | telemetry | share | export | "
+                  f"reset (forget route) | remove{RESET}")
+        elif action == "ping":
+            await self.ping(c)
+        elif action == "telemetry":
+            await self.telemetry(c)
+        elif action == "share":
+            ev = await self.mc.commands.share_contact(c["public_key"])
+            info(f"shared {c['adv_name']}'s advert with radios in direct range" if ev.type != EventType.ERROR
+                 else f"{RED}share failed: {ev.payload}")
+        elif action == "export":
+            ev = await self.mc.commands.export_contact(c["public_key"])
+            if ev.type == EventType.CONTACT_URI:
+                info(f"{c['adv_name']} contact card (others can import it):")
+                print(f"   {ev.payload['uri']}")
+            else:
+                info(f"{RED}export failed: {ev.payload}")
+        elif action == "reset":
+            ev = await self.mc.commands.reset_path(c)
+            if ev.type != EventType.ERROR:
+                c["out_path"], c["out_path_len"] = "", -1
+                info(f"{c['adv_name']}: route forgotten; the next message floods and finds a new one")
+            else:
+                info(f"{RED}reset failed: {ev.payload}")
+        elif action == "remove":
+            await self.handle(f"/remove {c['adv_name']}")
+        else:
+            info("actions: " + ", ".join(self.MANAGE_ACTIONS))
+
+    async def ping(self, c):
+        """Round trip to a contact by path discovery: time, hops each way, and routes."""
+        name = c["adv_name"]
+        info(f"pinging {name}...")
+        t0 = time.monotonic()
+        ev = await self.mc.commands.send_path_discovery_sync(c, min_timeout=10)
+        rtt = time.monotonic() - t0
+        if ev is None or ev.type == EventType.ERROR:
+            info(f"{YELLOW}{name}: no answer after {rtt:.1f}s (off, out of range, or busy)")
+            return
+        p = ev.payload
+
+        def route(kind):
+            n = p.get(f"{kind}_path_len", -1)
+            if n is None or n < 0:
+                return "?"
+            if n == 0:
+                return "direct"
+            size = p.get(f"{kind}_path_hash_len") or 1
+            names = self.path_names(p.get(f"{kind}_path", ""), size - 1)
+            return f"{n} hop{'s' if n != 1 else ''}: " + " → ".join(names)
+        info(f"{GREEN}{name} answered in {rtt:.1f}s{RESET}{YELLOW}; there: {route('out')}; "
+             f"back: {route('in')}")
+        self.log("STAT", "ping", name, f"{rtt:.1f}s out={route('out')} in={route('in')}")
+
+    def format_lpp(self, items):
+        """Readable lines from Cayenne LPP telemetry readings."""
+        units = {"voltage": "V", "temperature": "°C", "humidity": "%", "barometer": "hPa",
+                 "current": "A", "power": "W", "altitude": "m", "percentage": "%",
+                 "luminosity": "lux", "distance": "m"}
+        me = self.mc.self_info or {}
+        lines = []
+        for it in items or []:
+            t, v, ch = it.get("type", "?"), it.get("value"), it.get("channel")
+            if isinstance(v, dict) and ("latitude" in v or "lat" in v):
+                lat, lon = v.get("latitude", v.get("lat")), v.get("longitude", v.get("lon"))
+                text = f"{lat:.6f}, {lon:.6f}"
+                if v.get("altitude") is not None:
+                    text += f", {v['altitude']} m altitude"
+                if me.get("adv_lat") or me.get("adv_lon"):
+                    d = self.distance_m(me["adv_lat"], me["adv_lon"], lat, lon)
+                    text += (f"  ({d:.0f} m" if d < 1000 else f"  ({d / 1000:.1f} km") + \
+                            f" {bearing_text(me['adv_lat'], me['adv_lon'], lat, lon)})"
+                lines.append(("position", text))
+            elif isinstance(v, dict):
+                lines.append((t, ", ".join(f"{k} {x}" for k, x in v.items())))
+            else:
+                val = f"{v:g}" if isinstance(v, float) else str(v)
+                extra = ""
+                if t == "voltage" and isinstance(v, (int, float)) and 3.0 < v < 4.4:
+                    extra = f" (~{battery_pct(int(v * 1000))}%)"
+                text = f"{val} {units.get(t, '')}".strip() + extra
+                if t == "temperature" and isinstance(v, (int, float)):     # Fahrenheit first
+                    text = f"{v * 9 / 5 + 32:.1f} °F ({v:.1f} °C)"
+                lines.append((t, text))
+            if ch not in (None, 1):
+                lines[-1] = (f"{lines[-1][0]} [ch {ch}]", lines[-1][1])
+        return lines
+
+    async def telemetry(self, c=None):
+        """Telemetry (battery, temperature, position, sensors) of this companion or a contact."""
+        if c is None:
+            ev = await self.mc.commands.get_self_telemetry()
+            items = ev.payload.get("lpp") if ev.type != EventType.ERROR else None
+            who = (self.mc.self_info or {}).get("name", "this companion")
+        else:
+            who = c["adv_name"]
+            if c.get("type") in (2, 3):
+                ok, responded = await self.login(c, quiet=True)
+                if not ok:
+                    info(f"{YELLOW}{who}: " + ("login refused" if responded else "no answer to login"))
+                    return
+            info(f"asking {who} for telemetry...")
+            items = await self.mc.commands.req_telemetry_sync(c, min_timeout=10)
+        if items is None:
+            info(f"{YELLOW}{who}: no telemetry (no answer, or that node doesn't share telemetry "
+                 "with you)")
+            return
+        print(f"   {BOLD}{who}{RESET} telemetry")
+        rows = self.format_lpp(items) or [("", "nothing reported")]
+        for k, v in rows:
+            print(f"   {DIM}{k:<20}{RESET}{v}")
+        if c is not None and c.get("type") in (2, 3) and not any("temp" in k.lower() for k, _ in rows) \
+                and not self.sessions.get(c["public_key"], {}).get("admin"):
+            info(f"{DIM}a repeater shares only its battery with guests; for temperature and sensors, "
+                 f"log in as admin once (/admin {who} <password>), then /telemetry {who} again{RESET}")
+        self.log("STAT", "telemetry", who, "; ".join(f"{k} {v}" for k, v in rows))
+
+    def _distance_text(self, c):
+        """' 1.2 km NE' from this companion to contact c, or '' if a position is missing."""
+        me = self.mc.self_info or {}
+        if not c or not self.has_loc(c) or not (me.get("adv_lat") or me.get("adv_lon")):
+            return ""
+        d = self.distance_m(me["adv_lat"], me["adv_lon"], c["adv_lat"], c["adv_lon"])
+        dist = f"{d:.0f} m" if d < 1000 else f"{d / 1000:.1f} km"
+        return f"{dist} {bearing_text(me['adv_lat'], me['adv_lon'], c['adv_lat'], c['adv_lon'])}"
+
+    async def cmd_neighbors(self, arg):
+        """Which nodes a repeater hears directly, with signal quality."""
+        await self.mc.ensure_contacts(follow=True)
+        targets = list(self.repeaters_matching(arg)) if arg else []
+        if len(targets) > 1:
+            reps = [c for c in targets if c.get("type") == 2]
+            targets = reps or targets
+        if len(targets) != 1:
+            info("usage: /neighbors <repeater or room>" if not targets and not arg else
+                 ("matches: " + ", ".join(c["adv_name"] for c in targets) if targets
+                  else f"no repeater matching '{arg}'"))
+            return
+        c = targets[0]
+        if c.get("type") != 2:
+            info(f"{YELLOW}{c['adv_name']} is a room server; only repeaters keep a neighbor list. "
+                 f"Try /discover to see what's in range of you.")
+            return
+        ok, responded = await self.login(c, quiet=True)
+        if not ok:
+            info(f"{YELLOW}{c['adv_name']}: " + ("login refused" if responded else "no answer to login"))
+            return
+        info(f"asking {c['adv_name']} which nodes it hears...")
+        res = await self.mc.commands.fetch_all_neighbours(c, min_timeout=10)
+        if not res:
+            info(f"{YELLOW}{c['adv_name']}: no answer (out of range, busy, or older firmware)")
+            return
+        rows = sorted(res.get("neighbours", []), key=lambda n: -n.get("snr", -99))
+        print(f"   {BOLD}{c['adv_name']}{RESET} hears {len(rows)} node{'s' if len(rows) != 1 else ''} directly"
+              f"  {DIM}(SNR: above 0 good, below -10 weak){RESET}")
+        for n in rows:
+            nc = self.mc.get_contact_by_key_prefix(n["pubkey"])
+            name = nc["adv_name"] if nc else f"[{n['pubkey']}]"
+            kind = CONTACT_TYPES.get(nc.get("type"), "") if nc else ""
+            snr = n.get("snr", 0)
+            col = GREEN if snr >= 0 else (YELLOW if snr >= -10 else RED)
+            dist = ""
+            if nc and self.has_loc(nc) and self.has_loc(c):   # how far the neighbor is from the repeater
+                d = self.distance_m(c["adv_lat"], c["adv_lon"], nc["adv_lat"], nc["adv_lon"])
+                dist = (f"{d:.0f} m" if d < 1000 else f"{d / 1000:.1f} km") + " from it"
+            note = ""
+            if nc and nc.get("type") != 2:     # repeaters only track repeater adverts
+                note = f"  {YELLOW}(old entry: from when it was a repeater; {kind}s aren't tracked){RESET}"
+            print(f"   {name:<24} {DIM}{kind:<9}{RESET}{col}SNR {snr:>5.1f}{RESET}  "
+                  f"{DIM}heard {self.ago(n.get('secs_ago', 0))}{('  ' + dist) if dist else ''}{RESET}{note}")
+        self.log("STAT", "neighbors", c["adv_name"],
+                 " ".join(f"{n['pubkey']}:{n.get('snr', 0)}" for n in rows))
+
+    DISCOVER_TYPES = {"companions": 2, "repeaters": 4, "rooms": 8, "sensors": 16}
+
+    async def cmd_discover(self, arg):
+        """Ask every radio in direct range to answer; list who did and how well."""
+        if arg and arg.lower() not in ("all", "repeaters", "repeater"):
+            info("usage: /discover   (only repeaters answer discovery; to check a room server or "
+                 "a person, use /ping <name>)")
+            return
+        mask = 0xFF
+        found = {}
+
+        def on_resp(ev):
+            if ev.payload.get("tag") == tag_hex:
+                found[ev.payload.get("pubkey", "")] = ev.payload
+        tag = random.randint(1, 0xFFFFFFFF)
+        tag_hex = tag.to_bytes(4, "little").hex()
+        sub = self.mc.dispatcher.subscribe(EventType.DISCOVER_RESPONSE, on_resp)
+        try:
+            ev = await self.mc.commands.send_node_discover_req(mask, prefix_only=True, tag=tag)
+            if ev is None or ev.type == EventType.ERROR:
+                info(f"{RED}couldn't send the discover request")
+                return
+            info("asking repeaters in direct range to answer (about 8 s)...")
+            last, start = -1, time.monotonic()
+            while time.monotonic() - start < 20:          # stop 5 s after the last answer
+                await asyncio.sleep(1)
+                if len(found) != last:
+                    last, quiet_since = len(found), time.monotonic()
+                elif time.monotonic() - quiet_since >= 5 and time.monotonic() - start >= 8:
+                    break
+        finally:
+            sub.unsubscribe()
+        if not found:
+            info("no repeater in direct range answered (repeaters limit how often they answer; "
+                 "try again in a minute)")
+            return
+        types = {1: "companion", 2: "repeater", 3: "room", 4: "sensor"}
+        print(f"   {len(found)} repeater{'s' if len(found) != 1 else ''} in direct range  "
+              f"{DIM}(you→them = how well they hear you; them→you = how well you hear them; "
+              f"(new) = not in your contacts){RESET}")
+        for pk, n in sorted(found.items(), key=lambda kv: -kv[1].get("SNR", -99)):
+            nc = self.mc.get_contact_by_key_prefix(pk)
+            name = f"{nc['adv_name']:<24}" if nc else \
+                f"{'[' + pk[:8] + '] (new)':<24}".replace("(new)", f"{YELLOW}(new){RESET}")
+            dist = self._distance_text(nc)
+            print(f"   {name} {DIM}{types.get(n.get('node_type'), '?'):<10}{RESET}"
+                  f"you→them SNR {n.get('SNR_in', 0):>5.1f}   them→you SNR {n.get('SNR', 0):>5.1f}"
+                  f" RSSI {n.get('RSSI', 0)}{('  ' + DIM + dist + RESET) if dist else ''}")
+
+    async def cmd_location(self, arg):
+        """Set this companion's position (used for distances; shared only if sharing is on)."""
+        si = self.mc.self_info or {}
+        words = arg.replace(",", " ").split()
+        if words[:1] == ["share"] and words[1:2] in (["on"], ["off"]):
+            ev = await self.mc.commands.set_advert_loc_policy(1 if words[1] == "on" else 0)
+            if ev.type != EventType.ERROR:
+                si["adv_loc_policy"] = 1 if words[1] == "on" else 0
+                info("your position " + ("will be included in your adverts" if words[1] == "on"
+                                         else "will not be shared in adverts"))
+            return
+        if words == ["off"]:
+            lat = lon = 0.0
+        elif len(words) == 2:
+            try:
+                lat, lon = float(words[0]), float(words[1])
+            except ValueError:
+                lat = None
+            if lat is None or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                info("usage: /location <lat> <lon>   e.g. /location 34.8935 -80.8425")
+                return
+        else:
+            lat0, lon0 = si.get("adv_lat") or 0, si.get("adv_lon") or 0
+            pos = f"{lat0:.6f}, {lon0:.6f}" if (lat0 or lon0) else "not set"
+            shared = "shared in adverts" if si.get("adv_loc_policy") else "not shared"
+            info(f"position: {pos} ({shared}). /location <lat> <lon> | off | share on|off")
+            return
+        ev = await self.mc.commands.set_coords(lat, lon)
+        if ev.type == EventType.ERROR:
+            info(f"{RED}couldn't set the position: {ev.payload}")
+            return
+        si["adv_lat"], si["adv_lon"] = lat, lon
+        info("position cleared" if not (lat or lon) else
+             f"position set to {lat:.6f}, {lon:.6f}; distances now show in /info and /manage"
+             + ("" if si.get("adv_loc_policy") else " (not shared with others)"))
+
+    async def cmd_private_key(self):
+        """Show this companion's private key, after a warning."""
+        print(f"   {RED}{BOLD}The private key IS this companion's identity.{RESET} Anyone who has it "
+              "can read your private messages and pretend to be you. Only use it to back up the "
+              "companion or move its identity to new hardware.")
+        if not await self._confirm("Show the private key? [y/N] "):
+            info("not shown")
+            return
+        ev = await self.mc.commands.export_private_key()
+        if ev.type == EventType.PRIVATE_KEY:
+            print(f"   {ev.payload['private_key'].hex()}")
+        elif ev.type == EventType.DISABLED:
+            info(f"{YELLOW}this companion's firmware doesn't allow exporting the private key")
+        else:
+            info(f"{RED}couldn't read the private key: {ev.payload}")
+
+    # ---------- walk-test bot ----------
+    BOT_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "walktest.csv") \
+        if not FROZEN else os.path.expanduser("~/.local/share/meshchat/walktest.csv")
+
+    def cmd_bot(self, arg):
+        """/bot [on [names] | off | add <name> | remove <name> | stats]"""
+        words = arg.split()
+        sub = words[0].lower() if words else ""
+        names = " ".join(words[1:])
+        if sub in ("on", "add") and names:
+            c = self.find_contact(names)
+            if not c:
+                return
+            self.bot_allow.add(c["public_key"])
+        elif sub == "remove" and names:
+            c = self.find_contact(names)
+            if c:
+                self.bot_allow.discard(c["public_key"])
+        if sub == "on":
+            if not self.bot_allow:
+                info("usage: /bot on <contact>   (the companion you'll walk with, e.g. /bot on MyPhone)")
+                return
+            self.bot_on = True
+        elif sub == "off":
+            self.bot_on = False
+        elif sub == "stats":
+            self.bot_stats_print()
+            return
+        elif sub not in ("", "add", "remove"):
+            info("usage: /bot on [contact] | off | add <contact> | remove <contact> | stats")
+            return
+        self.settings["bot_on"], self.settings["bot_allow"] = self.bot_on, sorted(self.bot_allow)
+        save_settings(self.settings)
+        who = ", ".join(self.contact_name(k) for k in sorted(self.bot_allow)) or "nobody"
+        info(f"walk-test bot {'ON' if self.bot_on else 'off'}; answers: {who}"
+             + (". Send it any message; 'stats' = summary, 'help' = commands. Results go to "
+                f"{self.BOT_FILE}" if self.bot_on else ""))
+        self.invalidate_ui()
+
+    def bot_stats_text(self, key=None):
+        """Summary of this session's tests: one person's (key) or everyone's."""
+        t = [x for x in self.bot_tests if key is None or x.get("key") == key]
+        if not t:
+            return "no tests yet: send me any private message to start one"
+        snrs = [x["snr"] for x in t if x["snr"] is not None]
+        hops = [x["hops"] for x in t if isinstance(x["hops"], int)]
+        far = [x["dist"] for x in t if x["dist"] is not None]
+        parts = [f"{len(t)} test{'s' if len(t) != 1 else ''} since {time.strftime('%H:%M', time.localtime(t[0]['time']))}"]
+        if snrs:
+            parts.append(f"SNR best {max(snrs):+.1f} worst {min(snrs):+.1f}")
+        if hops:
+            parts.append("all direct" if max(hops) == 0 else f"max {max(hops)} hop{'s' if max(hops) != 1 else ''}")
+        if far:
+            parts.append(f"farthest {max(far) / 1000:.2f} km")
+        return ", ".join(parts)
+
+    def bot_stats_print(self):
+        info("walk test, everyone: " + self.bot_stats_text())
+        for k in sorted({x["key"] for x in self.bot_tests}):
+            info(f"   {self.contact_name(k)}: " + self.bot_stats_text(k))
+
+    @staticmethod
+    def bot_command(text):
+        """'stats' / 'help' if the message is one of the bot's commands ("Stats." counts)."""
+        word = (text or "").strip().lower().strip(" .!?,")
+        return word if word in ("stats", "help", "ping", "trace") else ("help" if (text or "").strip() == "?" else "")
+
+    async def bot_reply(self, sender, m, in_room=None):
+        """Answer a walk-test message with how well it was heard, and record it."""
+        key, now = sender["public_key"], time.time()
+        if now - self.bot_last.get(key, 0) < 5:          # never loop with another bot
+            return
+        sent = m.get("sender_timestamp") or 0
+        if 120 < now - sent < 2 * 86400:                 # an old message, not someone walking now
+            info(f"{DIM}bot: not answering {sender['adv_name']}'s message from "
+                 f"{time.strftime('%H:%M', time.localtime(sent))} (too old to measure){RESET}")
+            return
+        self.bot_last[key] = now
+        text = self.bot_command(m.get("text", ""))
+        if in_room and not text:
+            return
+        if text == "help":
+            await self.send_dm(sender, "[bot] Any msg = signal test. Also: stats = your summary, "
+                                       "ping = round-trip time, trace = signal at each repeater")
+            return
+        if text in ("ping", "trace") and in_room:
+            await self.send_dm(sender, f"[bot] send '{text}' to me privately, not in {in_room}")
+            return
+        if text == "stats" and in_room:              # a room post can't be measured: summary only
+            have = any(x["key"] == key for x in self.bot_tests)
+            note = f" (to run a test, message me privately, not in {in_room})" if have else ""
+            await self.send_dm(sender, fit("[bot] " + self.bot_stats_text(key) + note))
+            return
+        try:
+            rs = await self.mc.commands.get_stats_radio()
+            rssi = rs.payload.get("last_rssi") if rs.type != EventType.ERROR else None
+        except Exception:
+            rssi = None
+        snr = m.get("SNR")
+        n = m.get("path_len", -1)
+        if n == 255:
+            hops, how = "route", "along its saved route"
+        elif n is None or n < 0:
+            hops, how = None, ""
+        else:
+            hops, how = n, "direct" if n == 0 else f"{n} hop{'s' if n != 1 else ''}"
+        await asyncio.sleep(1.5)                         # let the companion learn the route back
+        await self.mc.ensure_contacts(follow=True)
+        c = self.mc.contacts.get(key, sender)
+        back = ""
+        if c.get("out_path_len", -1) > 0:
+            back = "via " + ">".join(self.path_names(c.get("out_path", ""), c.get("out_path_hash_mode")))
+        me = self.mc.self_info or {}
+        dist = None
+        if self.has_loc(c) and (me.get("adv_lat") or me.get("adv_lon")):
+            dist = self.distance_m(me["adv_lat"], me["adv_lon"], c["adv_lat"], c["adv_lon"])
+        self.bot_tests.append({"key": key, "time": now, "snr": snr, "rssi": rssi, "hops": hops, "dist": dist})
+        num = sum(1 for x in self.bot_tests if x["key"] == key)
+        parts = [f"[bot] #{num} {time.strftime('%H:%M', time.localtime(now))}"]
+        if snr is not None:
+            parts.append(f"SNR {snr:+.1f}")
+        if rssi is not None:
+            parts.append(f"RSSI {rssi}")
+        if how:
+            parts.append(how)
+        if back:
+            parts.append(back)
+        if dist is not None:
+            fresh = now - (c.get("last_advert") or 0) < 600
+            parts.append(f"{dist / 1000:.2f} km" + ("" if fresh else " (old position)"))
+        reply = ", ".join(parts)
+        if len(reply.encode()) > MAX_BYTES and back:      # long route names: drop them first
+            parts.remove(back)
+            reply = ", ".join(parts)
+        reply = fit(reply)
+        try:
+            new = not os.path.exists(self.BOT_FILE)
+            os.makedirs(os.path.dirname(self.BOT_FILE), exist_ok=True)
+            fd = os.open(self.BOT_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)  # has positions
+            with open(fd, "a", encoding="utf-8", newline="") as f:
+                w = csv.writer(f)
+                if new:
+                    w.writerow(["time", "from", "message", "snr", "rssi", "hops", "route_back",
+                                "lat", "lon", "distance_m"])
+                lat, lon = (c.get("adv_lat"), c.get("adv_lon")) if self.has_loc(c) else ("", "")
+                blank = lambda v: "" if v is None else v
+                w.writerow([time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now)), c["adv_name"],
+                            " ".join(m.get("text", "").split()), blank(snr), blank(rssi), blank(hops),
+                            back, lat, lon, "" if dist is None else round(dist)])
+        except OSError as e:
+            info(f"{YELLOW}bot: couldn't save the test to {self.BOT_FILE}: {e}")
+        res = await self.send_dm(c, reply) or {}
+        if text == "stats":                          # a private 'stats' is a test, then the summary
+            await self.send_dm(c, fit("[bot] stats: " + self.bot_stats_text(key)))
+        elif text == "ping":                         # the test reply above was the ping
+            await self.send_dm(c, self.bot_ping_text(res))
+        elif text == "trace":
+            await self.send_dm(c, fit(await self.bot_trace_text(c, snr)))
+
+    @staticmethod
+    def bot_ping_text(res):
+        """How long the reply took to reach the walker and confirm back."""
+        if not res.get("delivered"):
+            return "[bot] ping: my reply was not confirmed, so no round-trip time"
+        n = res.get("attempts", 1)
+        tries = "1st try" if n <= 1 else f"{n} tries"
+        how = "by flood" if res.get("flood") else "by route"
+        rtt = res.get("rtt")
+        t = f"{rtt:.1f} s" if rtt is not None else "?"
+        return f"[bot] ping: round trip {t} ({tries}, {how})"
+
+    async def bot_trace_text(self, c, snr):
+        """Trace the repeaters between here and the walker, in plain text."""
+        hops, _, _ = self._contact_trace_hops(c)
+        if c.get("out_path_len", -1) == 0 or not hops:
+            if c.get("out_path_len", -1) == 0:
+                heard = f" (your signal here SNR {snr:+.1f})" if snr is not None else ""
+                return f"[bot] trace: you're direct to me, no repeaters in between{heard}"
+            return "[bot] trace: no route to you known yet; send another message, then trace"
+        payload, err = await self.run_trace(hops)
+        if err:
+            return f"[bot] trace: no answer from the repeaters ({err})"
+        nodes = payload.get("path") or []
+        steps = []
+        for n in nodes:
+            v = f"{n['snr']:+.1f}" if n.get("snr") is not None else "?"
+            steps.append(f"{self.format_hop(n['hash'], include_hex=False)} {v}" if "hash" in n
+                         else f"back to me {v}")
+        snrs = [n["snr"] for n in nodes if n.get("snr") is not None]
+        worst = f" (weakest {min(snrs):+.1f})" if snrs else ""
+        return "[bot] trace: me > " + " > ".join(steps) + worst
+
+    async def cmd_advert(self, arg):
+        """Send the companion's advert: zero-hop (radios in direct range) or flood (whole mesh)."""
+        if arg not in ("", "flood", "local"):
+            info("usage: /advert   (nearby radios only)   or   /advert flood   (whole mesh)")
+            return
+        flood = arg == "flood"
+        ev = await self.mc.commands.send_advert(flood=flood)
+        if ev.type == EventType.ERROR:
+            info(f"{RED}advert failed: {ev.payload}")
+        else:
+            name = (self.mc.self_info or {}).get("name", "companion")
+            info(f"sent {'flood' if flood else 'zero-hop'} advert for {name}"
+                 + (" (repeaters pass it across the mesh)" if flood else
+                    " (heard by radios in direct range)"))
+
+    async def cmd_rxgain(self, words):
+        """Show or set the radio's receive boost (set radio.rxgain) through the CLI tunnel."""
+        if words and words[0].lower() not in ("on", "off"):
+            info("usage: /companion rxgain [on|off]")
+            return
+        cmd = f"set radio.rxgain {words[0].lower()}" if words else "get radio.rxgain"
+        try:
+            ev = await self.mc.commands.run_cli_command(cmd)
+        except Exception as e:
+            info(f"{RED}rxgain: {e}")
+            return
+        if ev.type == EventType.ERROR:
+            info(f"{YELLOW}this companion's firmware doesn't take that command "
+                 "(it needs MeshCore v1.14 or newer)")
+            return
+        reply = (ev.payload or {}).get("text", "").strip().lstrip(">").strip()
+        if not words:
+            info(f"receive boost (rxgain): {reply or '?'}")
+        elif reply.upper().startswith("OK"):
+            info(f"receive boost turned {words[0].lower()} (check with /companion rxgain after a restart to confirm it was saved)")
+        else:
+            info(f"{YELLOW}rxgain: {reply or 'no reply'}")
+
+    async def companion_cli(self, cmd):
+        """Run a text command on the companion (firmware v1.14+); returns the reply or None."""
+        try:
+            ev = await self.mc.commands.run_cli_command(cmd)
+        except Exception as e:
+            info(f"{RED}{cmd}: {e}")
+            return None
+        if ev.type == EventType.ERROR:
+            info(f"{YELLOW}this companion's firmware doesn't take '{cmd}' (it needs MeshCore v1.14 or newer)")
+            return None
+        return (ev.payload or {}).get("text", "").strip().lstrip(">").strip()
+
+    async def cmd_agc(self, words):
+        """Show or set agc.reset.interval (seconds; 0 = off)."""
+        if words and not words[0].isdigit():
+            info("usage: /companion agc [seconds]   (0 = off)")
+            return
+        reply = await self.companion_cli(f"set agc.reset.interval {words[0]}" if words
+                                         else "get agc.reset.interval")
+        if reply is None:
+            return
+        if not words:
+            info(f"AGC reset interval: {reply or '?'} seconds (0 = off)")
+        elif reply.upper().startswith("OK"):
+            info(f"AGC reset interval set to {words[0]} s")
+        else:
+            info(f"{YELLOW}agc: {reply or 'no reply'}")
+
+    async def cmd_companion(self):
+        """Show the connected companion's settings."""
+        c = self.mc.commands
+        si = self.mc.self_info or {}
+
+        async def get(fn, *a):
+            try:
+                ev = await fn(*a)
+                return ev.payload if ev.type != EventType.ERROR else {}
+            except Exception:
+                return {}
+        dq = await get(c.send_device_query)
+        bat = await get(c.get_bat)
+        clk = await get(c.get_time)
+        tun = await get(c.get_tuning) if hasattr(c, "get_tuning") else {}
+        cv = await get(c.get_custom_vars) if hasattr(c, "get_custom_vars") else {}
+        onoff = lambda v: "on" if v else "off"
+        rows = [
+            ("name", si.get("name", "?")),
+            ("public key", (si.get("public_key") or "?")[:16] + "..."),
+            ("hardware", dq.get("model", "?")),
+            ("firmware", f"{dq.get('ver', '?')} (built {dq.get('fw_build', '?')})"),
+            ("radio", f"{si.get('radio_freq', '?')} MHz, bw {si.get('radio_bw', '?')} kHz, "
+                      f"SF{si.get('radio_sf', '?')}, CR{si.get('radio_cr', '?')}"),
+            ("tx power", f"{si.get('tx_power', '?')} dBm (max {si.get('max_tx_power', '?')})"),
+        ]
+        lat, lon = si.get("adv_lat") or 0, si.get("adv_lon") or 0
+        rows.append(("location", f"{lat:.5f}, {lon:.5f}" if (lat or lon) else "not set"))
+        pol = si.get("adv_loc_policy")
+        if pol is not None:
+            rows.append(("share location", "yes" if pol else "no"))
+        if bat:
+            mv = bat.get("level", 0)
+            pct = battery_pct(mv) if mv else None
+            rows.append(("battery", f"{mv / 1000:.2f} V" + (f" (~{pct}%)" if pct is not None else "")))
+            if bat.get("total_kb"):
+                rows.append(("storage", f"{bat.get('used_kb', 0)} of {bat['total_kb']} KB used"))
+        if clk.get("time"):
+            off = clk["time"] - time.time()
+            rows.append(("clock", time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(clk["time"]))
+                         + ("" if abs(off) < 60 else f"  {YELLOW}(off by {uptime_text(abs(off))}){RESET}")))
+        rows += [
+            ("contacts", f"{len(self.mc.contacts)} (max {dq.get('max_contacts', '?')}); "
+                         f"auto-add {'off (manual)' if si.get('manual_add_contacts') else 'on'}"),
+            ("channels", ", ".join(f"{i} {n}" for i, n in self.channels.items()) or "none"),
+            ("multi acks", onoff(si.get("multi_acks"))),
+            ("path hash size", f"{(dq.get('path_hash_mode') or 0) + 1} byte(s)"),
+        ]
+        if "ble_pin" in dq:
+            rows.append(("BLE PIN", "random, shown on screen" if not dq["ble_pin"] else str(dq["ble_pin"])))
+        if tun:
+            rows.append(("tuning", f"rx delay {tun.get('rx_delay')}, airtime factor "
+                                   f"{tun.get('airtime_factor', 0) / 1000:g}"))
+        if cv:
+            rows.append(("custom vars", ", ".join(f"{k}={v}" for k, v in cv.items())))
+        tele = [f"{k.split('_')[-1]} {v}" for k, v in si.items() if k.startswith("telemetry_mode_")]
+        if tele:
+            rows.append(("telemetry", ", ".join(tele)))
+        for k, v in rows:
+            print(f"   {k:<15} {v}")
+
+    def spawn(self, coro):
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+
+        def _done(t):
+            self._bg_tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    info(f"{RED}background task error: {exc}")
+
+        task.add_done_callback(_done)
+        return task
+
+    async def shutdown(self):
+        pending = [t for t in self._bg_tasks if not t.done()]
+        for t in pending:
+            t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    def log(self, direction, chat, who, text):
+        log(direction, chat, who, text, log_file=self.log_file)
+
+    def set_target(self, new_target):
+        if self.target is not None and self.target != new_target:
+            self.prev_target = self.target
+        self.admin_key = None
+        self.target = new_target
+        self.unread.pop(new_target, None)
+        self.invalidate_ui()
+        self.remember_target()
+
+    def remember_target(self):
+        """Save the current chat so the next start returns to it."""
+        if self.target is None:
+            return
+        kind, val = self.target
+        saved = ({"kind": "ch", "index": val, "name": self.channels.get(val, "")} if kind == "ch"
+                 else {"kind": "dm", "key": val})
+        if self.settings.get("last_chat") != saved:
+            self.settings["last_chat"] = saved
+            try:
+                save_settings(self.settings)
+            except OSError:
+                pass
+
+    def restore_target(self):
+        """Return to the chat that was open at the last exit. True if it did."""
+        saved = self.settings.get("last_chat") or {}
+        if saved.get("kind") == "ch":
+            idx = saved.get("index")
+            if idx in self.channels and self.channels[idx] == saved.get("name", self.channels[idx]):
+                self.set_target(("ch", idx))
+                info(f"back on channel {idx}: {self.channels[idx]}")
+                return True
+        elif saved.get("kind") == "dm":
+            c = self.dm_contact(saved.get("key"))
+            if c:
+                self.set_target(("dm", c["public_key"]))
+                if c.get("type") == 3:
+                    info(f"back in room {c['adv_name']}; logging in...")
+                    self.spawn(self.rejoin_room(c))
+                else:
+                    info(f"back chatting with {c['adv_name']} ({self.route(c)})")
+                return True
+        return False
+
+    async def rejoin_room(self, c):
+        ok, responded = await self.login(c, quiet=True)
+        if ok:
+            info(f"in room {c['adv_name']}")
+        else:
+            info(f"{YELLOW}{c['adv_name']}: " + ("login refused; use /room to log in" if responded
+                                                 else "no answer; use /room to try again"))
+
+    def effective_max_bytes(self):
+        if self.admin_key is None and self.target and self.target[0] == "ch":
+            me = (self.mc.self_info or {}).get("name", "")
+            if me:
+                return max(1, MAX_BYTES - len(f"{me}: ".encode()))
+        return MAX_BYTES
+
+    def has_saved_password(self, c):
+        return c["public_key"] in self.passwords or c["adv_name"] in self.passwords
+
+    def get_saved_password(self, c):
+        key, name = c["public_key"], c["adv_name"]
+        entry = self.passwords.get(key)
+        if isinstance(entry, dict):
+            return entry.get("password")
+        if isinstance(entry, str):
+            return entry
+        if name in self.passwords:
+            pw = self.passwords.pop(name)
+            pw = pw.get("password") if isinstance(pw, dict) else pw
+            if pw is not None:
+                self.passwords[key] = {"name": name, "password": pw}
+                save_passwords(self.passwords)
+            return pw
+        return None
+
+    def set_saved_password(self, c, password):
+        key, name = c["public_key"], c["adv_name"]
+        existing = self.get_saved_password(c)
+        if existing == password and key in self.passwords:
+            return False
+        self.passwords.pop(name, None)
+        self.passwords[key] = {"name": name, "password": password}
+        save_passwords(self.passwords)
+        return True
+
+    def split_name_password(self, arg, room_only=False):
+        """Parse '<name> [password]' allowing spaces in contact names."""
+        match_fn = (lambda q: [c for c in self.repeaters_matching(q) if c.get("type") == 3]) \
+            if room_only else self.repeaters_matching
+        if not match_fn(arg) and " " in arg:
+            name, _, password = arg.rpartition(" ")
+            return name.strip(), password
+        return arg, None
+
+    # ---------- setup ----------
+    async def load(self):
+        await self.mc.commands.get_contacts()
+        for idx in range(MAX_CHANNELS):
+            ev = await self.mc.commands.get_channel(idx)
+            if ev.type == EventType.ERROR:
+                break
+            name = ev.payload.get("channel_name", "")
+            if name:
+                self.channels[idx] = name
+        self.mc.subscribe(EventType.CONTACT_MSG_RECV, self.on_dm)
+        self.mc.subscribe(EventType.CHANNEL_MSG_RECV, self.on_channel)
+        self.mc.subscribe(EventType.ADVERTISEMENT, self.on_advert)
+        self.mc.subscribe(EventType.NEW_CONTACT, self.on_new_contact)
+        self.mc.subscribe(EventType.CONNECTED, self.on_connected)
+        self.mc.subscribe(EventType.DISCONNECTED, self.on_disconnected)
+        await self.mc.start_auto_message_fetching()
+        # The library fetches only one queued message at startup; drain the rest
+        # (messages that arrived while no app was connected).
+        await self.fetch_stored()
+
+    async def on_connected(self, _event):
+        was_down = not self.connected
+        self.connected = True
+        self.invalidate_ui()
+        if was_down:
+            info(f"{GREEN}Bluetooth reconnected; syncing contacts and stored messages...")
+            await self.mc.ensure_contacts(follow=True)
+            n = await self.fetch_stored()
+            if n:
+                info(f"{n} stored message{'s' if n != 1 else ''} fetched")
+
+    async def on_disconnected(self, _event):
+        self.connected = False
+        self.sessions.clear()
+        self.invalidate_ui()
+        info(f"{YELLOW}Bluetooth disconnected; waiting to reconnect...")
+
+    async def fetch_stored(self):
+        """Fetch every message waiting on the companion; returns how many there were.
+        Messages fetched here get one summary notification instead of one each."""
+        count = 0
+        self.notify_batch = []
+        try:
+            while True:
+                ev = await self.mc.commands.get_msg()
+                if ev.type in (EventType.NO_MORE_MSGS, EventType.ERROR):
+                    return count
+                count += 1
+                await asyncio.sleep(0.05)
+        finally:
+            batch, self.notify_batch = self.notify_batch, None
+            if batch:
+                who = ", ".join(dict.fromkeys(t for t, _ in batch))
+                self.notify(f"{len(batch)} message{'s' if len(batch) != 1 else ''} waiting",
+                            f"from {who}")
+
+    # ---------- desktop notifications ----------
+    def wants_notify(self, kind):
+        """kind: 'dm' (private message or room post), 'mention', or 'channel'."""
+        mode = self.notify_mode
+        return mode == "all" or (mode == "dm" and kind in ("dm", "mention"))
+
+    def notify(self, title, body, kind="dm"):
+        """Pop up a desktop notification (and a sound), without blocking the chat."""
+        if not self.wants_notify(kind):
+            return
+        if self.notify_batch is not None:          # draining stored messages: summarize later
+            self.notify_batch.append((title, body))
+            return
+        self.spawn(self._notify(title, body))
+
+    async def _notify(self, title, body):
+        import shutil
+        safe = body.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        cmds = []
+        if shutil.which("notify-send"):
+            cmds.append(["notify-send", "-a", "meshchat", "-i", "mail-message-new",
+                         "-c", "im.received", title, safe[:300]])
+        sound = "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga"
+        if self.notify_sound and shutil.which("paplay") and os.path.exists(sound):
+            cmds.append(["paplay", sound])
+        for cmd in cmds:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                await asyncio.wait_for(proc.wait(), 10)
+            except (OSError, asyncio.TimeoutError):
+                pass
+
+    def cmd_notify(self, arg):
+        words = arg.lower().split()
+        if words and words[0] in ("all", "dm", "off"):
+            self.notify_mode = words[0]
+            self.settings["notify"] = self.notify_mode
+            words = words[1:]
+        if words[:1] == ["sound"] and words[1:2] in (["on"], ["off"]):
+            self.notify_sound = words[1] == "on"
+            self.settings["notify_sound"] = self.notify_sound
+            words = words[2:]
+        if words:
+            info("usage: /notify [all|dm|off] [sound on|off]")
+            return
+        if arg:
+            save_settings(self.settings)
+        what = {"all": "every incoming message", "off": "nothing",
+                "dm": "private messages, room posts, and channel messages that mention you"}
+        info(f"desktop notifications: {what[self.notify_mode]}; sound "
+             f"{'on' if self.notify_sound else 'off'}")
+        if arg and self.notify_mode != "off":
+            self.spawn(self._notify("meshchat", "notifications are on"))
+
+    # ---------- incoming ----------
+    def contact_name(self, prefix):
+        c = self.mc.get_contact_by_key_prefix(prefix)
+        return c["adv_name"] if c else prefix
+
+    @staticmethod
+    def hops(msg):
+        n = msg.get("path_len", -1)
+        if n is None or n < 0 or n == 255:
+            return ""
+        return " direct" if n == 0 else f" {n} hop{'s' if n != 1 else ''}"
+
+    def _mark_unread(self, target):
+        if self.target != target or self.admin_key is not None:
+            self.unread[target] = self.unread.get(target, 0) + 1
+            self.invalidate_ui()
+
+    async def on_dm(self, event):
+        m = event.payload
+        name = self.contact_name(m["pubkey_prefix"])
+        sender = self.mc.get_contact_by_key_prefix(m["pubkey_prefix"])
+        if m.get("txt_type") == TXT_CLI_DATA:            # a repeater's reply to an /admin command
+            if sender:
+                for fut in self._admin_waiters.get(sender["public_key"], []):
+                    if not fut.done():
+                        fut.set_result(True)
+            for i, line in enumerate(m["text"].splitlines() or [""]):
+                lead = f"{DIM}{stamp()}{RESET} {BLUE}{BOLD}{name} ⟩{RESET} " if i == 0 else "        "
+                print(f"{lead}{line}")
+            self.log("IN", "admin", name, m["text"].replace("\n", " | "))
+            return
+        if sender and sender.get("type") == 3:          # a post relayed by a room server
+            sig = m.get("signature", "")
+            author = self.contact_name(sig) if sig else "?"
+            if sig and author == sig:
+                author = f"[{sig}]"
+            print(f"{DIM}{stamp(m.get('sender_timestamp'))}{RESET} {MAGENTA}[room {name}]{RESET} "
+                  f"{CYAN}{BOLD}{author}{RESET}: {m['text']}")
+            self.log("IN", f"room {name}", author, m["text"])
+            self._mark_unread(("dm", sender["public_key"]))
+            self.notify(f"{author} in {name}", m["text"])
+            if self.bot_on and sig and self.bot_command(m["text"]):   # walk-test 'stats' posted in a room
+                who = next((k for k in self.bot_allow if k.startswith(sig.lower())), None)
+                if who and who in self.mc.contacts:
+                    self.spawn(self.bot_reply(self.mc.contacts[who], m, in_room=name))
+            return
+        snr = f" SNR {m['SNR']:.1f}" if "SNR" in m else ""
+        print(f"{DIM}{stamp(m.get('sender_timestamp'))}{RESET} {GREEN}{BOLD}"
+              f"{name}{RESET} {DIM}(DM{self.hops(m)}{snr}){RESET}: {m['text']}")
+        self.log("IN", "DM", f"{name}{self.hops(m)}{snr}", m["text"])
+        self.notify(name, m["text"])
+        if sender:
+            self.last_dm_key = sender["public_key"]
+            self._mark_unread(("dm", sender["public_key"]))
+            if self.bot_on and sender["public_key"] in self.bot_allow:
+                self.spawn(self.bot_reply(sender, m))
+
+    async def on_channel(self, event):
+        m = event.payload
+        idx = m["channel_idx"]
+        ch = self.channels.get(idx, f"ch{idx}")
+        text = m["text"]
+        sender, sep, body = text.partition(": ")
+        if not sep:
+            sender, body = "?", text
+        me = (self.mc.self_info or {}).get("name", "")
+        mention = bool(me and me.lower() in body.lower())
+        tag = f" {YELLOW}{BOLD}[mention]{RESET}" if mention else ""
+        print(f"{DIM}{stamp(m.get('sender_timestamp'))}{RESET} {MAGENTA}[{ch}]{RESET}{tag} "
+              f"{CYAN}{BOLD}{sender}{RESET}{DIM}{self.hops(m)}{RESET}: {body}")
+        self.log("IN", f"#{ch.lstrip('#')}", f"{sender}{self.hops(m)}", body)
+        self._mark_unread(("ch", idx))
+        self.notify(f"{sender} in {ch}", body, "mention" if mention else "channel")
+
+    @staticmethod
+    def route(c):
+        n = c.get("out_path_len", -1)
+        if n is None or n < 0:
+            return "flood"
+        return "direct" if n == 0 else f"{n} hop{'s' if n != 1 else ''}"
+
+    async def on_advert(self, event):
+        key = event.payload.get("public_key", "")
+        is_new = key not in self.mc.contacts
+        await self.mc.ensure_contacts(follow=True)      # pick up the updated/new contact
+        c = self.mc.contacts.get(key)
+        name = c["adv_name"] if c else key[:12]
+        kind = CONTACT_TYPES.get(c["type"], "?") if c else "?"
+        if is_new:
+            self.log("ADV", "new node", name, kind)
+            if self.adverts != "off":
+                print(f"{DIM}{stamp()}{RESET} {YELLOW}{BOLD}~ NEW node: {name}{RESET} {DIM}({kind}){RESET}")
+        else:
+            self.log("ADV", "advert", name, f"{kind}, {self.route(c)}")
+            if self.adverts == "all":
+                print(f"{DIM}{stamp()} ~ advert from {name} ({kind}, {self.route(c)}){RESET}")
+
+    async def on_new_contact(self, event):
+        # only sent when the companion is set to add contacts manually
+        c = event.payload
+        kind = CONTACT_TYPES.get(c.get("type"), "?")
+        name = c.get("adv_name", "?")
+        print(f"{DIM}{stamp()}{RESET} {YELLOW}{BOLD}~ NEW node (pending — /add {name}): "
+              f"{name}{RESET} {DIM}({kind}){RESET}")
+        self.log("ADV", "new (pending)", name, kind)
+
+    # ---------- /heard ----------
+    @staticmethod
+    def ago(secs, suffix=True):
+        secs = max(0, int(secs))
+        for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+            if secs >= size:
+                return f"{secs // size}{unit}{' ago' if suffix else ''}"
+        return "just now" if suffix else "<1m"
+
+    @staticmethod
+    def last_heard(c):
+        """Best guess at when we last heard from a contact: the newer of the node's own
+        advert time (its clock) and the companion's record-update time (our clock)."""
+        sent, seen = c.get("last_advert", 0) or 0, c.get("lastmod", 0) or 0
+        if Chat.clock_wrong(c, time.time()):
+            sent = 0                    # node's clock is off; trust only our own record
+        return max(sent, seen)
+
+    @staticmethod
+    def clock_wrong(c, now):
+        sent, seen = c.get("last_advert", 0) or 0, c.get("lastmod", 0) or 0
+        return bool(sent) and (sent > now + 3600 or (seen and seen - sent > 30 * 86400))
+
+    async def show_heard(self, query=""):
+        """Contacts sorted by when they were last heard; flags nodes whose clock is clearly wrong."""
+        await self.mc.ensure_contacts(follow=True)
+        now = time.time()
+        rows = [c for c in self.mc.contacts.values() if query.lower() in c["adv_name"].lower()]
+        rows.sort(key=self.last_heard, reverse=True)
+        if not rows:
+            info("no matching contacts")
+        for c in rows:
+            t = self.last_heard(c)
+            heard = self.ago(now - t) if t else "never"
+            note = ""
+            if self.clock_wrong(c, now):
+                sent = time.strftime('%Y-%m-%d', time.localtime(c["last_advert"]))
+                note = f"  {RED}(node clock wrong: says {sent}){RESET}"
+            print(f"   {c['adv_name']:<28} {DIM}{CONTACT_TYPES.get(c['type'], '?'):<9}{RESET}"
+                  f"{heard:>10}   {DIM}{self.route(c)}{RESET}{note}")
+
+    # ---------- /info & paths ----------
+    @staticmethod
+    def decode_hops(hexpath, mode):
+        if mode is None or mode < 0 or not hexpath:
+            return []
+        size = (mode + 1) * 2                     # hex chars per hop
+        return [hexpath[i:i + size] for i in range(0, len(hexpath), size)]
+
+    def format_hop(self, h, include_hex=True):
+        matches = [c["adv_name"] for c in self.mc.contacts.values()
+                   if c["public_key"].startswith(h) and c.get("type") in (2, 3)]
+        if len(matches) == 1:
+            return f"{matches[0]} ({h})" if include_hex else matches[0]
+        if len(matches) > 1:
+            return f"{h} ({'/'.join(matches[:3])}{'…' if len(matches) > 3 else ''}?)"
+        return h
+
+    def path_names(self, hexpath, mode):
+        """Turn a path (hex string of hop hashes) into repeater names where known."""
+        return [self.format_hop(h) for h in self.decode_hops(hexpath, mode)]
+
+    async def cmd_info(self, query):
+        await self.mc.ensure_contacts(follow=True)
+        c = self.find_contact(query)
+        if not c:
+            return
+        await self.show_contact(c)
+
+    async def show_contact(self, c):
+        now = time.time()
+        row = lambda k, v: print(f"   {DIM}{k:<20}{RESET}{v}")
+        print(f"   {BOLD}{c['adv_name']}{RESET}")
+        row("type", CONTACT_TYPES.get(c.get("type"), f"unknown ({c.get('type')})"))
+        row("public key", c["public_key"])
+        lat, lon = c.get("adv_lat", 0), c.get("adv_lon", 0)
+        if lat or lon:
+            loc_str = f"{lat:.6f}, {lon:.6f}"
+            me = self.mc.self_info or {}
+            if me.get("adv_lat") or me.get("adv_lon"):
+                d = self.distance_m(me["adv_lat"], me["adv_lon"], lat, lon)
+                dist = f"{d:.0f} m" if d < 1000 else f"{d / 1000:.1f} km"
+                loc_str += f"  {DIM}({dist} {bearing_text(me['adv_lat'], me['adv_lon'], lat, lon)}){RESET}"
+            row("location", loc_str)
+        else:
+            row("location", "not shared")
+        sent = c.get("last_advert", 0)
+        if sent:
+            clock = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(sent))
+            note = f"  {RED}(clock looks wrong){RESET}" if self.clock_wrong(c, now) else ""
+            row("advert time", f"{clock}  {DIM}(node's own clock){RESET}{note}")
+        t = self.last_heard(c)
+        row("last heard", self.ago(now - t) if t else "never")
+        # route we use to reach it and route its latest advert arrived on
+        route_str, advert_str, adv = await self._route_and_advert_info(c)
+        row("route to it", route_str)
+        n = c.get("out_path_len", -1)
+        if n is not None and n > 0:
+            row("out path (hex)", f"{c.get('out_path', '')}  {DIM}({(c.get('out_path_hash_mode') or 0) + 1}-byte hops){RESET}")
+        row("advert came via", advert_str)
+        hops = []
+        if n is not None and n >= 0:
+            hops.append(f"{n} by saved route")
+        if adv and adv.get("path_len", -1) >= 0:
+            hops.append(f"{adv['path_len']} by last advert")
+        row("hops away", ", ".join(hops) if hops else "unknown (no route or advert path yet)")
+
+    async def _route_and_advert_info(self, c):
+        out = self.path_names(c.get("out_path", ""), c.get("out_path_hash_mode"))
+        n = c.get("out_path_len", -1)
+        route_str = ("flood (no saved path)" if n is None or n < 0
+                     else ("direct (zero hops)" if n == 0 else " → ".join(out)))
+        ev = await self.mc.commands.get_advert_path(c)
+        advert_payload = None
+        if ev.type == EventType.ADVERT_PATH:
+            advert_payload = ev.payload
+            a = ev.payload
+            if a.get("path_len", -1) == 0:
+                arrived = "direct (heard it without a repeater)"
+            elif a.get("path_len", -1) > 0:
+                arrived = " → ".join(self.path_names(a["path"], a["path_hash_mode"])) + " → you"
+            else:
+                arrived = "unknown"
+        else:
+            arrived = f"{DIM}not recorded{RESET}"
+        return route_str, arrived, advert_payload
+
+    # ---------- /trace, /bestpath, /path ----------
+    @staticmethod
+    def _is_hex(s):
+        return bool(s) and len(s) % 2 == 0 and all(ch in "0123456789abcdefABCDEF" for ch in s)
+
+    def _repeater_by_prefix(self, hex_prefix):
+        p = hex_prefix.lower()
+        matches = [c for c in self.mc.contacts.values()
+                   if c["public_key"].lower().startswith(p) and c.get("type") in (2, 3)]
+        return matches[0] if len(matches) == 1 else None
+
+    def _min_unique_width(self, contacts_list, widths=(2, 4, 8)):
+        reps = [c for c in self.mc.contacts.values() if c.get("type") in (2, 3)]
+        for w in widths:
+            ok = True
+            for target in contacts_list:
+                pref = target["public_key"][:w].lower()
+                hits = [r for r in reps if r["public_key"][:w].lower() == pref]
+                if len(hits) > 1:
+                    ok = False
+                    break
+            if ok:
+                return w
+        return widths[-1]
+
+    def _normalize_hops(self, items, valid_widths, truncate_6_to_4=False):
+        """Convert contacts or hex prefixes into (list_of_uniform_hex_hops, width) or (None, None)."""
+        if not items:
+            return [], valid_widths[0]
+        resolved, raw_lengths = [], []
+        for item in items:
+            if isinstance(item, dict):
+                resolved.append(item)
+            else:
+                rep = self._repeater_by_prefix(item)
+                if rep is not None:
+                    resolved.append(rep)
+                else:
+                    h = item.lower()
+                    if truncate_6_to_4 and len(h) == 6:
+                        h = h[:4]       # trace supports 1, 2, 4, 8 byte hashes (not 3-byte)
+                    resolved.append(h)
+                    raw_lengths.append(len(h))
+        if raw_lengths:
+            if len(set(raw_lengths)) != 1 or raw_lengths[0] not in valid_widths:
+                return None, None
+            width = raw_lengths[0]
+        else:
+            known = [x for x in resolved if isinstance(x, dict)]
+            width = self._min_unique_width(known, valid_widths)
+        return [x["public_key"][:width].lower() if isinstance(x, dict) else x for x in resolved], width
+
+    def _normalize_trace_hops(self, items):
+        hops, _ = self._normalize_hops(items, (2, 4, 8, 16), truncate_6_to_4=True)
+        return hops
+
+    def _normalize_path_hops(self, items):
+        if not items:
+            return "", 0
+        hops, width = self._normalize_hops(items, (2, 4, 6))
+        if hops is None:
+            return None, None
+        return "".join(hops), (width // 2) - 1
+
+    def _parse_hop_tokens(self, tokens, valid_hex_lengths):
+        """Parse repeater names or hex prefixes into items for _normalize_hops; returns (items, err)."""
+        items = []
+        for tok in tokens:
+            if self._is_hex(tok):
+                if len(tok) not in valid_hex_lengths:
+                    allowed = ", ".join(str(x) for x in valid_hex_lengths)
+                    return None, f"invalid hex hop '{tok}' (use {allowed} hex chars)"
+                items.append(tok.lower())
+            else:
+                matches = self.repeaters_matching(tok)
+                if len(matches) == 1:
+                    items.append(matches[0])
+                elif matches:
+                    return None, "ambiguous repeater '" + tok + "': " + ", ".join(m["adv_name"] for m in matches)
+                else:
+                    return None, f"no repeater/room matching '{tok}'"
+        return items, None
+
+    def _roundtrip_trace_hops(self, outbound_hops, target_contact=None):
+        """Build round-trip trace hop list from one-way outbound hops (and optional repeater target)."""
+        if target_contact is not None and target_contact.get("type") in (2, 3):
+            items = list(outbound_hops) + [target_contact] + list(reversed(outbound_hops))
+        elif outbound_hops:
+            items = list(outbound_hops) + list(reversed(outbound_hops[:-1]))
+        else:
+            return None
+        return self._normalize_trace_hops(items)
+
+    @staticmethod
+    def _snr_color(snr):
+        if snr >= 5:
+            return GREEN
+        if snr > 0:
+            return YELLOW
+        return RED
+
+    def format_trace_chain(self, nodes):
+        parts = ["you"]
+        for n in nodes:
+            snr = n.get("snr")
+            snr_txt = f"{self._snr_color(snr)}{snr:+.2f} dB{RESET}" if snr is not None else "?"
+            dest = self.format_hop(n["hash"]) if "hash" in n else "you"
+            parts.append(f"──({snr_txt})──▶ {dest}")
+        return " ".join(parts)
+
+    async def run_trace(self, hops):
+        """Send a trace along *hops* (list of equal-length hex prefixes) and return (payload, error)."""
+        if not hops:
+            return None, "no hops to trace"
+        tag = random.randint(1, 0xFFFFFFFF)
+        expected_tags = {tag}
+        fut = asyncio.get_running_loop().create_future()
+
+        def on_trace(event):
+            p = event.payload or {}
+            a = event.attributes or {}
+            ev_tag = p.get("tag", a.get("tag"))
+            if ev_tag in expected_tags and not fut.done():
+                fut.set_result(p)
+
+        sub = self.mc.dispatcher.subscribe(EventType.TRACE_DATA, on_trace)
+        try:
+            ev = await self.mc.commands.send_trace(auth_code=0, tag=tag, flags=None, path=",".join(hops))
+            if ev.type == EventType.ERROR:
+                return None, f"trace failed: {ev.payload}"
+            ack = (ev.payload or {}).get("expected_ack")
+            if isinstance(ack, (bytes, bytearray)) and len(ack) == 4:
+                expected_tags.add(int.from_bytes(ack, "little"))
+            ms = (ev.payload or {}).get("suggested_timeout", 0)
+            wait = max(0.05, ms / 1000 * 1.5) if ms else TRACE_DEFAULT_TIMEOUT
+            try:
+                payload = await asyncio.wait_for(fut, timeout=wait)
+            except asyncio.TimeoutError:
+                return None, "timeout waiting for trace reply"
+            return payload, None
+        finally:
+            sub.unsubscribe()
+
+    def _contact_trace_hops(self, c):
+        out_hops = self.hop_list(c)
+        if c.get("type") in (2, 3):
+            return self._roundtrip_trace_hops(out_hops, c), c, None
+        if out_hops:
+            note = (f"{DIM}({c['adv_name']} is a {CONTACT_TYPES.get(c.get('type'), 'contact')} node; "
+                    f"tracing repeater path to its last hop){RESET}")
+            return self._roundtrip_trace_hops(out_hops), c, note
+        return None, c, (f"{c['adv_name']} is a {CONTACT_TYPES.get(c.get('type'), 'contact')} node with no "
+                         "saved repeater path (only repeaters/rooms forward trace packets)")
+
+    def _resolve_trace_tokens(self, arg):
+        # Support contact names containing spaces when no comma is used
+        if "," not in arg:
+            q = arg.strip().lower()
+            matches = [c for c in self.mc.contacts.values() if c["adv_name"].lower() == q]
+            if not matches and " " in q:
+                matches = [c for c in self.mc.contacts.values() if q in c["adv_name"].lower()]
+            if len(matches) == 1:
+                return self._contact_trace_hops(matches[0])
+
+        tokens = [t for t in arg.replace(",", " ").split() if t]
+        if not tokens:
+            return None, None, "usage: /trace [contact | hop1,hop2,...]"
+        if len(tokens) == 1:
+            tok = tokens[0]
+            if self._is_hex(tok):
+                if len(tok) not in (2, 4, 8, 16):
+                    return None, None, "hex hop length must be 2, 4, 8, or 16 characters"
+                return [tok.lower()], None, None
+            c = self.find_contact(tok)
+            return self._contact_trace_hops(c) if c else (None, None, None)
+
+        items, err = self._parse_hop_tokens(tokens, (2, 4, 8, 16))
+        if err:
+            return None, None, err
+        hops = self._normalize_trace_hops(items)
+        if hops is None:
+            return None, None, "hex hops in one trace must all have the same length (2, 4, 8, or 16 chars)"
+        return hops, None, None
+
+    async def cmd_trace(self, arg):
+        await self.mc.ensure_contacts(follow=True)
+        if not arg:
+            c = self.admin_contact() or self.current_dm_contact()
+            if c is None:
+                info("usage: /trace [contact | hop1,hop2,...]")
+                return
+            arg = c["adv_name"]
+        hops, target_c, note = self._resolve_trace_tokens(arg)
+        if hops is None:
+            if note:
+                info(note)
+            return
+        if note:
+            info(note)
+        route_lbl = " → ".join(self.format_hop(h) for h in hops)
+        info(f"tracing: you → {route_lbl} → you ...")
+        payload, err = await self.run_trace(hops)
+        if err:
+            info(f"{YELLOW}trace: {err}")
+            return
+        nodes = payload.get("path") or []
+        if not nodes:
+            info(f"{YELLOW}trace reply had no hop metrics (path_len={payload.get('path_len', 0)})")
+            return
+        chain = self.format_trace_chain(nodes)
+        snrs = [n["snr"] for n in nodes if "snr" in n]
+        summary = f"  {DIM}(min {min(snrs):+.2f} dB, avg {sum(snrs)/len(snrs):+.2f} dB){RESET}" if snrs else ""
+        print(f"   {chain}{summary}")
+        who = target_c["adv_name"] if target_c else ",".join(hops)
+        self.log("STAT", "trace", who, " ".join(f"{n.get('hash', 'you')}:{n.get('snr', '?')}" for n in nodes))
+
+    async def _confirm(self, question):
+        if self.prompt_session is None:
+            return False
+        try:
+            ans = await self.ask(question)
+        except (EOFError, KeyboardInterrupt):
+            return False
+        return ans.strip().lower() in ("y", "yes")
+
+    async def _set_contact_path(self, c, out_hops):
+        """Apply *out_hops* (empty list = direct 0-hop) to contact *c* on the companion."""
+        path_hex, mode = self._normalize_path_hops(out_hops)
+        if path_hex is None:
+            info(f"{RED}cannot encode path (hops must be 1, 2, or 3 bytes each)")
+            return False
+        ev = await self.mc.commands.change_contact_path(c, path_hex, path_hash_mode=mode)
+        if ev.type == EventType.ERROR:
+            info(f"{RED}failed to set path for {c['adv_name']}: {ev.payload}")
+            return False
+        c["out_path"] = path_hex
+        c["out_path_hash_mode"] = mode
+        c["out_path_len"] = len(out_hops)
+        self.invalidate_ui()
+        return True
+
+    async def _reset_contact_path(self, c):
+        ev = await self.mc.commands.reset_path(c)
+        if ev.type == EventType.ERROR:
+            info(f"{RED}failed to reset path to {c['adv_name']}: {ev.payload}")
+            return False
+        c["out_path"], c["out_path_len"] = "", -1
+        self.invalidate_ui()
+        info(f"path to {c['adv_name']} reset; next message will flood")
+        return True
+
+    def _candidate_direct_repeaters(self, target, limit=3):
+        """Return direct/recent repeaters as 1-hop bridge candidates for *target*."""
+        me = self.mc.self_info or {}
+        has_me = bool(me.get("adv_lat") or me.get("adv_lon"))
+        reps = [r for r in self.mc.contacts.values()
+                if r.get("type") in (2, 3) and r["public_key"] != target["public_key"]
+                and r.get("out_path_len") == 0]
+        if self.has_loc(target):
+            reps.sort(key=lambda r: (
+                self.distance_m(target["adv_lat"], target["adv_lon"], r["adv_lat"], r["adv_lon"])
+                + (self.distance_m(me["adv_lat"], me["adv_lon"], r["adv_lat"], r["adv_lon"])
+                   if has_me else 0)
+                if self.has_loc(r) else float("inf"),
+                -self.last_heard(r),
+            ))
+        else:
+            reps.sort(key=self.last_heard, reverse=True)
+        return reps[:limit]
+
+    async def cmd_bestpath(self, arg):
+        await self.mc.ensure_contacts(follow=True)
+        c = self.find_contact(arg) if arg else (self.admin_contact() or self.current_dm_contact())
+        if not c:
+            if not arg:
+                info("usage: /bestpath <contact>")
+            return
+        is_rep = c.get("type") in (2, 3)
+        candidates = []   # list of (label, out_hops_list_or_contacts)
+        seen_keys = set()
+
+        def add_cand(label, hops):
+            path_hex, _ = self._normalize_path_hops(hops)
+            if path_hex is None:
+                return
+            # Avoid looping hops or passing through target itself
+            tpref = c["public_key"].lower()
+            hop_hexes = [h["public_key"][:4].lower() if isinstance(h, dict) else h.lower() for h in hops]
+            if len(hop_hexes) != len(set(hop_hexes)):
+                return
+            if any((isinstance(hops[i], dict) and hops[i]["public_key"] == c["public_key"])
+                   or (not isinstance(hops[i], dict) and self._repeater_by_prefix(h) is c)
+                   for i, h in enumerate(hop_hexes)):
+                return
+            key = tuple(h["public_key"] if isinstance(h, dict) else h.lower() for h in hops)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                candidates.append((label, hops))
+
+        if is_rep:
+            add_cand("direct", [])
+        cur_hops = self.hop_list(c)
+        cur_len = c.get("out_path_len", -1)
+        if cur_len == 0:
+            add_cand("direct", [])
+        elif cur_len > 0 and cur_hops:
+            add_cand("saved", cur_hops)
+
+        adv_ev = await self.mc.commands.get_advert_path(c)
+        if adv_ev.type == EventType.ADVERT_PATH:
+            ap = adv_ev.payload
+            if ap.get("path_len", -1) == 0:
+                add_cand("direct", [])
+            elif ap.get("path_len", -1) > 0:
+                adv_hops = list(reversed(self.decode_hops(ap.get("path", ""), ap.get("path_hash_mode"))))
+                if adv_hops:
+                    add_cand("advert", adv_hops)
+
+        if is_rep:
+            for r in self._candidate_direct_repeaters(c, limit=3):
+                if len(candidates) >= 5:
+                    break
+                add_cand(f"via {r['adv_name']}", [r])
+        elif hasattr(self.mc.commands, "send_path_discovery_sync"):
+            info(f"discovering paths to {c['adv_name']}...")
+            disc = await self.mc.commands.send_path_discovery_sync(c)
+            if disc is not None and disc.type != EventType.ERROR:
+                dp = disc.payload or {}
+                dlen = dp.get("out_path_len", -1)
+                if dlen == 0:
+                    add_cand("discovered", [])
+                elif dlen > 0 and dp.get("out_path"):
+                    dmode = max(0, (dp.get("out_path_hash_len", 1) or 1) - 1)
+                    dhops = self.decode_hops(dp["out_path"], dmode)
+                    if dhops:
+                        add_cand("discovered", dhops)
+
+        if is_rep and len(candidates) <= 1 and hasattr(self.mc.commands, "send_path_discovery_sync"):
+            disc = await self.mc.commands.send_path_discovery_sync(c)
+            if disc is not None and disc.type != EventType.ERROR:
+                dp = disc.payload or {}
+                if dp.get("out_path_len", 0) > 0 and dp.get("out_path"):
+                    dmode = max(0, (dp.get("out_path_hash_len", 1) or 1) - 1)
+                    dhops = self.decode_hops(dp["out_path"], dmode)
+                    if dhops:
+                        add_cand("discovered", dhops)
+
+        if not candidates:
+            info(f"no candidate paths found for {c['adv_name']} (try /flood or send a message first)")
+            return
+
+        results = []
+        for idx, (label, hops) in enumerate(candidates):
+            trace_hops = self._roundtrip_trace_hops(hops, c if is_rep else None)
+            if trace_hops:
+                if idx > 0:
+                    await asyncio.sleep(TRACE_PROBE_GAP)
+                hop_desc = "direct" if not hops else " → ".join(
+                    h["adv_name"] if isinstance(h, dict) else self.format_hop(h) for h in hops)
+                info(f"probing {label} ({hop_desc})...")
+                payload, err = await self.run_trace(trace_hops)
+                if payload and payload.get("path"):
+                    snrs = [n["snr"] for n in payload["path"] if "snr" in n]
+                    min_snr = min(snrs) if snrs else -99.0
+                    avg_snr = sum(snrs) / len(snrs) if snrs else -99.0
+                    results.append({"label": label, "hops": hops, "ok": True,
+                                    "min_snr": min_snr, "avg_snr": avg_snr, "nodes": payload["path"]})
+                else:
+                    results.append({"label": label, "hops": hops, "ok": False, "err": err or "no reply"})
+            else:
+                # Direct 0-hop for a non-repeater cannot be traced via send_trace
+                results.append({"label": label, "hops": hops, "ok": True,
+                                "min_snr": None, "avg_snr": None, "nodes": None})
+
+        working = [r for r in results if r["ok"]]
+        if not working:
+            info(f"{YELLOW}none of the {len(results)} candidate path(s) replied to trace")
+            return
+
+        # Rank: traced > untraced direct, solid SNR (>= -7 dB) before marginal, fewer hops, higher min SNR
+        working.sort(key=lambda r: (
+            r["min_snr"] is None,
+            (r["min_snr"] < -7.0) if r["min_snr"] is not None else False,
+            len(r["hops"]),
+            -(r["min_snr"] if r["min_snr"] is not None else -99.0),
+            -(r["avg_snr"] if r["avg_snr"] is not None else -99.0),
+        ))
+        best = working[0]
+        cur_norm = "" if cur_len == 0 else (None if cur_len < 0 else c.get("out_path", "").lower())
+        best_hex, best_mode = self._normalize_path_hops(best["hops"])
+
+        print(f"\n {BOLD}Route comparison for {c['adv_name']}{RESET}")
+        for r in results:
+            route_txt = "direct (0 hops)" if not r["hops"] else " → ".join(
+                h["adv_name"] if isinstance(h, dict) else self.format_hop(h) for h in r["hops"])
+            mark = f"{GREEN}★{RESET}" if r is best else (" " if r["ok"] else f"{RED}✗{RESET}")
+            if not r["ok"]:
+                metric = f"{DIM}{r.get('err', 'failed')}{RESET}"
+            elif r["min_snr"] is not None:
+                metric = f"min {self._snr_color(r['min_snr'])}{r['min_snr']:+.2f} dB{RESET}, avg {r['avg_snr']:+.2f} dB"
+            else:
+                metric = f"{DIM}untraced (direct chat){RESET}"
+            print(f"   {mark} {r['label']:<18} {route_txt:<36} {metric}")
+
+        if cur_norm is not None and best_hex == cur_norm:
+            info(f"{GREEN}current path to {c['adv_name']} is already the best tested")
+            return
+
+        best_desc = "direct (0 hops)" if not best["hops"] else " → ".join(
+            h["adv_name"] if isinstance(h, dict) else self.format_hop(h) for h in best["hops"])
+        if await self._confirm(f"Set path for {c['adv_name']} to {best_desc}? [y/N] "):
+            if await self._set_contact_path(c, best["hops"]):
+                info(f"{GREEN}path to {c['adv_name']} set to {best_desc} (mode {best_mode})")
+                self.log("STAT", "bestpath", c["adv_name"], best_desc)
+        else:
+            info("cancelled")
+
+    async def cmd_path(self, arg):
+        await self.mc.ensure_contacts(follow=True)
+        if not arg:
+            c = self.admin_contact() or self.current_dm_contact()
+            if not c:
+                info("usage: /path <contact> [hops | direct | flood | best]")
+                return
+            rest = ""
+        else:
+            first, _, tail = arg.partition(" ")
+            tail = tail.strip()
+            if first.lower() in ("direct", "flood", "best") and not any(
+                    x["adv_name"].lower() == first.lower() for x in self.mc.contacts.values()):
+                c = self.admin_contact() or self.current_dm_contact()
+                if not c:
+                    info("usage: /path <contact> [hops | direct | flood | best]")
+                    return
+                rest = arg.strip()
+            else:
+                c, rest = self.split_contact_and_rest(arg)
+                if c is None:
+                    c = self.find_contact(first)
+                    if not c:
+                        return
+                    rest = tail
+
+        if not rest:
+            route_str, advert_str, _ = await self._route_and_advert_info(c)
+            info(f"{c['adv_name']}: route = {route_str}; advert came via {advert_str}")
+            return
+        low = rest.lower()
+        if low == "best":
+            await self.cmd_bestpath(c["adv_name"])
+            return
+        if low == "flood":
+            await self._reset_contact_path(c)
+            return
+        if low == "direct":
+            if await self._set_contact_path(c, []):
+                info(f"path to {c['adv_name']} set to direct (0 hops)")
+            return
+
+        tokens = [t for t in rest.replace(",", " ").split() if t]
+        items, err = self._parse_hop_tokens(tokens, (2, 4, 6))
+        if err:
+            info(f"{RED}{err}" if "invalid hex" in err else err)
+            return
+        if await self._set_contact_path(c, items):
+            desc = " → ".join(h["adv_name"] if isinstance(h, dict) else self.format_hop(h) for h in items)
+            info(f"path to {c['adv_name']} set to {desc}")
+
+    # ---------- /analyze ----------
+    @staticmethod
+    def distance_m(lat1, lon1, lat2, lon2):
+        r = 6371000
+        p1, p2 = math.radians(lat1), math.radians(lat2)
+        dp, dl = p2 - p1, math.radians(lon2 - lon1)
+        a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+        return 2 * r * math.asin(math.sqrt(a))
+
+    @staticmethod
+    def has_loc(c):
+        return bool(c.get("adv_lat") or c.get("adv_lon"))
+
+    def hop_list(self, c):
+        return self.decode_hops(c.get("out_path", ""), c.get("out_path_hash_mode"))
+
+    def hop_name(self, h):
+        return self.format_hop(h, include_hex=False)
+
+    def analyze_scope(self, scope, now):
+        """Analyze contact/routing health without performing radio I/O."""
+        reps = [c for c in scope if c.get("type") in (2, 3)]
+        issues = []          # (severity 0=high .. 2=low, text)
+
+        # quiet repeaters (heard in the last 30 days, but not in 24 h)
+        quiet = [c for c in reps if 86400 < now - self.last_heard(c) <= 30 * 86400]
+        mine = [c for c in quiet if self.has_saved_password(c)]
+        others = [c for c in quiet if not self.has_saved_password(c)]
+        for c in sorted(mine, key=self.last_heard, reverse=True):
+            issues.append((0, f"Your repeater {c['adv_name']} not heard for "
+                              f"{self.ago(now - self.last_heard(c), suffix=False)} (down or out of range?)."))
+        if others:
+            others.sort(key=self.last_heard, reverse=True)
+            names = ", ".join(f"{c['adv_name']} ({self.ago(now - self.last_heard(c), suffix=False)})"
+                              for c in others)
+            issues.append((1 if len(others) < 3 else 2,
+                           f"{len(others)} repeater{'s' if len(others) != 1 else ''} not heard in over a day: "
+                           f"{names}. Normal for distant ones only reached by occasional flood adverts."))
+
+        # clocks
+        for c in scope:
+            if self.clock_wrong(c, now):
+                issues.append((1, f"{c['adv_name']}'s clock is wrong (says "
+                                  f"{time.strftime('%Y-%m-%d', time.localtime(c['last_advert']))}); "
+                                  "its adverts may be ignored. Set it with 'time' or log in from the app."))
+
+        # locations and clustering
+        no_loc_mine = [c["adv_name"] for c in reps if not self.has_loc(c) and self.has_saved_password(c)]
+        no_loc_other = [c["adv_name"] for c in reps if not self.has_loc(c) and not self.has_saved_password(c)]
+        if no_loc_mine:
+            issues.append((1, f"No location set on your repeater{'s' if len(no_loc_mine) != 1 else ''}: "
+                              + ", ".join(no_loc_mine) + "."))
+        if no_loc_other:
+            issues.append((2, f"No location set on {len(no_loc_other)} other repeater{'s' if len(no_loc_other) != 1 else ''}: "
+                              + ", ".join(no_loc_other) + "."))
+        located = [c for c in reps if self.has_loc(c)]
+        clusters, seen = [], set()
+        for i, a in enumerate(located):
+            if a["public_key"] in seen:
+                continue
+            group = [a]
+            for b in located[i + 1:]:
+                if b["public_key"] not in seen and self.distance_m(
+                        a["adv_lat"], a["adv_lon"], b["adv_lat"], b["adv_lon"]) < 100:
+                    group.append(b)
+            if len(group) > 1:
+                seen.update(g["public_key"] for g in group)
+                clusters.append(group)
+        for g in clusters:
+            issues.append((1, f"{len(g)} repeaters within 100 m of each other: "
+                              + ", ".join(x["adv_name"] for x in g)
+                              + ". They cover the same area but each repeats every flood; "
+                                "consider moving all but one."))
+
+        # routing
+        first_hops, direct, flood, routed = {}, 0, 0, 0
+        for c in scope:
+            hops = self.hop_list(c)
+            n = c.get("out_path_len", -1)
+            if n is None or n < 0:
+                flood += 1
+            elif n == 0:
+                direct += 1
+            else:
+                routed += 1
+                first_hops[hops[0]] = first_hops.get(hops[0], 0) + 1
+            if len(hops) != len(set(hops)):
+                issues.append((0, f"Saved path to {c['adv_name']} loops ("
+                                  + " → ".join(self.hop_name(h) for h in hops)
+                                  + f"). Fix with /to {c['adv_name']} then /flood."))
+            elif len(hops) >= 4:
+                issues.append((2, f"Saved path to {c['adv_name']} is {len(hops)} hops; "
+                                  "a /flood may find a shorter one."))
+        if routed >= 3 and first_hops:
+            h, n = max(first_hops.items(), key=lambda x: x[1])
+            if n / routed >= 0.8:
+                issues.append((1, f"{100 * n / routed:.0f}% of your saved routes go through "
+                                  f"{self.hop_name(h)}: if it fails, you lose those routes. "
+                                  "A second repeater you can reach directly would add redundancy."))
+
+        return {
+            "located": located,
+            "first_hops": first_hops,
+            "direct": direct,
+            "flood": flood,
+            "routed": routed,
+            "issues": issues,
+        }
+
+    async def cmd_analyze(self, query=""):
+        await self.mc.ensure_contacts(follow=True)
+        now = time.time()
+        allc = list(self.mc.contacts.values())
+        scope = [c for c in allc if query.lower() in c["adv_name"].lower()] if query else allc
+        H = lambda t: f"\n {BOLD}{t}{RESET}"
+
+        # 1. this companion
+        print(H(f"This companion ({(self.mc.self_info or {}).get('name', '?')})"))
+        core = await self.mc.commands.get_stats_core()
+        radio = await self.mc.commands.get_stats_radio()
+        extra_issues = []
+        if core.type == EventType.STATS_CORE and radio.type == EventType.STATS_RADIO:
+            c_, r_ = core.payload, radio.payload
+            up = max(1, c_.get("uptime_secs", 1))
+            duty = 100 * r_.get("tx_air_secs", 0) / up
+            print(f"   battery {bat_text(c_.get('battery_mv', 0))}   noise floor {r_.get('noise_floor')} dBm   "
+                  f"last SNR {r_.get('last_snr')}   uptime {uptime_text(up)}")
+            print(f"   airtime: sent {r_.get('tx_air_secs', 0)} s, received {r_.get('rx_air_secs', 0)} s "
+                  f"({duty:.2f}% transmitting)   errors {c_.get('errors', 0)}")
+            if r_.get("noise_floor", -120) > -95:
+                extra_issues.append((1, f"High noise floor at the companion ({r_['noise_floor']} dBm): "
+                                        "something nearby is interfering with reception."))
+            if c_.get("errors", 0):
+                extra_issues.append((2, f"The companion reports {c_['errors']} internal errors."))
+        else:
+            print(f"   {DIM}stats not available{RESET}")
+
+        # 2. activity
+        buckets = [("last hour", 3600), ("last 24 h", 86400), ("last 7 days", 7 * 86400),
+                   ("last 30 days", 30 * 86400), ("older", float("inf"))]
+        def bucket(c):
+            age = now - self.last_heard(c)
+            return next(name for name, lim in buckets if age <= lim)
+        print(H(f"Nodes{' matching ' + repr(query) if query else ''}: {len(scope)}"))
+        types = {}
+        for c in scope:
+            tname = CONTACT_TYPES.get(c.get("type"), "other")
+            types[tname] = types.get(tname, 0) + 1
+        print("   " + ",  ".join(f"{n} {t}{'s' if n != 1 else ''}" for t, n in sorted(types.items())))
+        counts = {b: 0 for b, _ in buckets}
+        for c in scope:
+            counts[bucket(c)] += 1
+        print("   heard: " + ",  ".join(f"{counts[b]} in {b}" if b != "older" else f"{counts[b]} older"
+                                          for b, _ in buckets))
+
+        report = self.analyze_scope(scope, now)
+        issues = extra_issues + report["issues"]
+
+        # 3. routing
+        print(H("Routing"))
+        print(f"   {report['direct']} direct,  {report['routed']} via a saved path,  "
+              f"{report['flood']} flood (no saved path)")
+        for h, n in sorted(report["first_hops"].items(), key=lambda x: -x[1]):
+            share = 100 * n / max(1, report["routed"])
+            print(f"   first hop {self.hop_name(h):<24} carries {n} route{'s' if n != 1 else ''} ({share:.0f}%)")
+
+        # 4. nearest repeaters to you
+        me = self.mc.self_info or {}
+        if me.get("adv_lat") or me.get("adv_lon"):
+            near = sorted(((self.distance_m(me["adv_lat"], me["adv_lon"], c["adv_lat"], c["adv_lon"]), c)
+                           for c in report["located"]), key=lambda x: x[0])[:5]
+            if near:
+                print(H("Nearest repeaters with a location"))
+                for d, c in near:
+                    dist = f"{d:.0f} m" if d < 1000 else f"{d / 1000:.1f} km"
+                    print(f"   {c['adv_name']:<28} {dist:>8}   heard {self.ago(now - self.last_heard(c))}")
+        elif report["located"]:
+            print(H("Nearest repeaters with a location"))
+            print(f"   {DIM}set your companion's coordinates to measure distances to repeaters{RESET}")
+
+        # 5. findings
+        print(H(f"Findings ({len(issues)})"))
+        if not issues:
+            print(f"   {GREEN}nothing stands out{RESET}")
+        marks = {0: f"{RED}!!{RESET}", 1: f"{YELLOW}! {RESET}", 2: f"{DIM}- {RESET}"}
+        for sev, text in sorted(issues, key=lambda x: x[0]):
+            print(f"   {marks[sev]} {text}")
+        print(f"\n   {DIM}Passive report from data on the companion. /health checks your repeaters "
+              f"over the air.{RESET}")
+        self.log("STAT", "analyze", query or "all", f"{len(scope)} nodes, {len(issues)} findings")
+
+    # ---------- repeaters: login, /bat, /health, /admin ----------
+    def repeaters_matching(self, query):
+        q = query.lower()
+        exact = [c for c in self.mc.contacts.values()
+                 if c.get("type") in (2, 3) and c["adv_name"].lower() == q]
+        if exact:
+            return exact
+        return sorted((c for c in self.mc.contacts.values()
+                       if c.get("type") in (2, 3) and q in c["adv_name"].lower()),
+                      key=lambda c: c["adv_name"].lower())
+
+    async def login(self, c, password=None, quiet=False, require_admin=False, force=False):
+        """Log in to a repeater/room. Uses the given password, else the saved one, else
+        tries a guest login with an empty password. Returns (ok, responded)."""
+        name, key = c["adv_name"], c["public_key"]
+        cached = self.sessions.get(key)
+        if not force and password is None and cached is not None:
+            if not require_admin or cached["admin"] or not self.has_saved_password(c):
+                return True, True
+        pw = password if password is not None else (self.get_saved_password(c) or "")
+        if not quiet:
+            info(f"logging in to {name}...")
+        ev = await self.mc.commands.send_login_sync(c, pw, min_timeout=8)
+        if ev is None or ev.type != EventType.LOGIN_SUCCESS:
+            self.sessions.pop(key, None)
+            if not quiet:
+                why = "no answer" if ev is None else "login refused (wrong password?)"
+                info(f"{RED}{name}: {why}")
+            return False, ev is not None
+        is_adm = bool(ev.payload.get("is_admin", False))
+        self.sessions[key] = {"admin": is_adm, "ts": time.time()}
+        if password is not None and self.set_saved_password(c, password):
+            info(f"password for {name} saved")
+        return True, True
+
+    async def get_status(self, c):
+        key = c["public_key"]
+        was_cached = key in self.sessions
+        ok, responded = await self.login(c, quiet=True)
+        if not ok:
+            return None, ("login refused" if responded else "no answer to login")
+        st = await self.mc.commands.req_status_sync(c, min_timeout=8)
+        if st:
+            return st, None
+        if was_cached:
+            self.sessions.pop(key, None)
+            ok, responded = await self.login(c, quiet=True, force=True)
+            if not ok:
+                return None, ("login refused" if responded else "no answer to login")
+            st = await self.mc.commands.req_status_sync(c, min_timeout=8)
+            if st:
+                return st, None
+        return None, "no answer to status request"
+
+    async def cmd_bat(self, query):
+        targets = self.repeaters_matching(query)
+        if not targets:
+            info(f"no repeater matching '{query}'")
+            return
+        for c in targets:
+            st, err = await self.get_status(c)
+            if st:
+                print(f"   {c['adv_name']:<28} {bat_text(st['bat'])}")
+                self.log("STAT", "bat", c["adv_name"], f"{st['bat']} mV")
+            else:
+                print(f"   {c['adv_name']:<28} {RED}{err}{RESET}")
+
+    def health_targets(self):
+        """Every repeater and room heard in the last week (a status check needs no password)."""
+        now = time.time()
+        nodes = [c for c in self.mc.contacts.values() if c.get("type") in (2, 3)]
+        targets = [c for c in nodes if now - self.last_heard(c) < 7 * 86400 or self.has_saved_password(c)]
+        targets.sort(key=lambda c: c["adv_name"].lower())
+        old = len(nodes) - len(targets)
+        if old:
+            info(f"{DIM}skipping {old} repeater{'s' if old != 1 else ''}/room{'s' if old != 1 else ''} "
+                 f"not heard for a week (check one with /health <name>){RESET}")
+        return targets
+
+    def pick_room(self, arg, usage):
+        """The room server to post to: the one named, or TTRoom, or the only room."""
+        rooms = [c for c in self.mc.contacts.values() if c.get("type") == 3]
+        if arg:
+            rooms = [c for c in self.repeaters_matching(arg) if c.get("type") == 3]
+        elif len(rooms) > 1:
+            rooms = [c for c in rooms if c["adv_name"].lower() == "ttroom"] or rooms
+        if len(rooms) != 1:
+            info(f"usage: {usage}   (which room? " +
+                 (", ".join(c["adv_name"] for c in rooms) if rooms else "no room server in contacts") + ")")
+            return None
+        return rooms[0]
+
+    @staticmethod
+    def pack_posts(head, entries):
+        """Join entries after head into as few posts as fit the radio limit."""
+        posts, cur = [], head
+        for i, e in enumerate(entries):
+            piece = e + ("." if i == len(entries) - 1 else ", ")
+            if len((cur + piece).encode()) > MAX_BYTES and cur.strip():
+                posts.append(cur.rstrip(", "))
+                cur = "(cont.) "
+            cur += piece
+        posts.append(cur.rstrip(", "))
+        return [fit(p) for p in posts]
+
+    async def post_to_room(self, room, posts, what):
+        """Show the posts, ask, then log in and post them. Nothing is sent without a 'y'."""
+        print(f"   {BOLD}{what} for {room['adv_name']}{RESET}:")
+        for p in posts:
+            print(f"   {CYAN}{p}{RESET}")
+        if not await self._confirm(f"Post this to {room['adv_name']}"
+                                   f"{f' as {len(posts)} posts' if len(posts) > 1 else ''}? (y/N) "):
+            info("not posted")
+            return
+        ok, responded = await self.login(room, quiet=True)
+        if not ok:
+            info(f"{RED}couldn't log in to {room['adv_name']}: " +
+                 ("login refused" if responded else "no answer"))
+            return
+        for p in posts:
+            await self.send_dm(room, p)
+
+    async def cmd_report(self, arg):
+        """Check every repeater and room, then post a short mesh health report to a room."""
+        room = self.pick_room(arg, "/report [room]")
+        if not room:
+            return
+        targets = self.health_targets()
+        if not targets:
+            info("no repeaters or rooms to check")
+            return
+        info(f"checking {len(targets)} repeaters and rooms for the report...")
+        entries, answered = [], 0
+        try:
+            for c in targets:
+                st, err = await self.get_status(c)
+                name = c["adv_name"]
+                if not st:
+                    entries.append(f"{name} NO ANSWER")
+                    continue
+                answered += 1
+                pct = battery_pct(st["bat"])
+                flags = []
+                if pct < 20:
+                    flags.append("LOW BATTERY")
+                if st["uptime"] < 3600:
+                    flags.append("restarted")
+                if st["noise_floor"] > -95:
+                    flags.append("noisy")
+                entries.append(f"{name} {pct}%" + (" " + " ".join(flags) if flags else ""))
+                self.log("STAT", "health", name,
+                         f"bat {st['bat']} mV, up {st['uptime']} s, noise {st['noise_floor']}, "
+                         f"snr {st['last_snr']}, queue {st['tx_queue_len']}")
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            info("report cancelled; nothing posted")
+            return
+        ok = "all answered" if answered == len(targets) else f"{answered} of {len(targets)} answered"
+        posts = self.pack_posts(f"Mesh health {time.strftime('%b %d %H:%M')}, {ok}: ", entries)
+        await self.post_to_room(room, posts, "report (battery % per node)")
+
+    # ---------- battery trend from the log ----------
+    LOG_VOLT = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\s+STAT\s+(health|bat|telemetry)\s+(.+?): (.*)$")
+
+    def battery_readings(self):
+        """{node name: [(time, mV), ...]} from the battery checks saved in the chat log."""
+        path = self.log_file or DEFAULT_LOG_FILE
+        out = {}
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    mt = self.LOG_VOLT.match(line.rstrip("\n"))
+                    if not mt:
+                        continue
+                    when, kind, name, rest = mt.groups()
+                    if kind == "health":
+                        mv = re.search(r"bat (\d+) mV", rest)
+                        mv = int(mv.group(1)) if mv else None
+                    elif kind == "bat":
+                        mv = re.match(r"(\d+) mV", rest)
+                        mv = int(mv.group(1)) if mv else None
+                    else:
+                        mv = re.search(r"voltage ([\d.]+) V", rest)
+                        mv = round(float(mv.group(1)) * 1000) if mv else None
+                    if mv and 2500 < mv < 4500:
+                        t = time.mktime(time.strptime(when, "%Y-%m-%d %H:%M:%S"))
+                        out.setdefault(name, []).append((t, mv))
+        except OSError:
+            pass
+        for v in out.values():
+            v.sort()
+        return out
+
+    @staticmethod
+    def battery_trend(readings):
+        """Night drain, day charge (%/h) and net change (%/day) from (time, mV) readings."""
+        if len(readings) < 2:
+            return None
+        pts = []                                         # thin to one reading per 45 minutes
+        for t, mv in readings:
+            if pts and t - pts[-1][0] < 45 * 60:
+                pts[-1] = (t, mv)
+            else:
+                pts.append((t, mv))
+        hod = lambda t: time.localtime(t).tm_hour + time.localtime(t).tm_min / 60
+        night = lambda h: h >= 16.5 or h < 8.5           # no useful sun
+        day = lambda h: 8 <= h < 17
+        sums = {"day": [0.0, 0.0], "night": [0.0, 0.0]}
+        for (t0, v0), (t1, v1) in zip(pts, pts[1:]):
+            hrs = (t1 - t0) / 3600
+            h0, h1 = hod(t0), hod(t1)
+            if night(h0) and night(h1) and hrs <= 16 and not (h0 < 8.5 and h1 >= 16.5):
+                k = "night"
+            elif day(h0) and day(h1) and hrs <= 9 and h1 >= h0:
+                k = "day"
+            else:
+                continue
+            sums[k][0] += battery_pct(v1) - battery_pct(v0)
+            sums[k][1] += hrs
+        rate = {k: (d / h if h >= 1 else None) for k, (d, h) in sums.items()}
+        t_now, v_now = pts[-1]
+        net = None                                       # same time of day, a whole number of days apart
+        for t, v in pts:
+            days = (t_now - t) / 86400
+            if days >= 0.9 and (abs(days - round(days)) * 24 <= 3 or days >= 2.5):
+                net = (battery_pct(v_now) - battery_pct(v)) / days
+                break                                    # earliest such reading: the longest span
+        return {"now_mv": v_now, "now_pct": battery_pct(v_now), "now_t": t_now, "since": pts[0][0],
+                "n": len(readings),
+                "day": rate["day"], "night": rate["night"], "net": net,
+                "low": min(v for _, v in pts), "high": max(v for _, v in pts)}
+
+    @staticmethod
+    def trend_text(name, tr, short=False):
+        if short:
+            net = f" {tr['net']:+.0f}%/day" if tr["net"] is not None else ""
+            return f"{name} {tr['now_pct']}%{net}"
+        old = time.time() - tr["now_t"] > 6 * 3600
+        when = f", as of {time.strftime('%b %d %H:%M', time.localtime(tr['now_t']))}" if old else ""
+        parts = [f"{name} battery {tr['now_pct']}% ({tr['now_mv'] / 1000:.2f} V{when})"]
+        if tr["night"] is not None:
+            parts.append(f"nights {tr['night']:+.1f}%/h")
+        if tr["day"] is not None:
+            parts.append(f"days {tr['day']:+.1f}%/h")
+        if tr["net"] is not None:
+            net = f"net {tr['net']:+.0f}%/day"
+            if tr["net"] < -0.5:
+                net += f" (~{tr['now_pct'] / -tr['net']:.0f} days left)"
+            elif tr["now_pct"] >= 97:
+                net = "full, keeping up"
+            elif tr["net"] > 0.5:
+                net += " (gaining)"
+            else:
+                net += " (holding steady)"
+            parts.append(net)
+        else:
+            parts.append("need readings a day apart for the daily trend")
+        return ", ".join(parts)
+
+    # ---------- map ----------
+    MAP_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "meshmap.html") \
+        if not FROZEN else os.path.expanduser("~/.local/share/meshchat/meshmap.html")
+    MAP_HTML = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Mesh map</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+ html,body,#map{height:100%;margin:0;font:14px system-ui,sans-serif}
+ .box{position:absolute;z-index:1000;background:#fff;padding:8px 10px;border-radius:6px;
+      box-shadow:0 1px 4px rgba(0,0,0,.3);line-height:1.5}
+ #legend{bottom:20px;left:10px} #title{top:10px;left:50px;font-weight:600}
+ .dot{display:inline-block;width:11px;height:11px;border-radius:50%;margin-right:6px;vertical-align:-1px;border:2px solid #fff;box-shadow:0 0 0 1px #555}
+ .line{display:inline-block;width:18px;height:3px;margin-right:6px;vertical-align:3px}
+ .pop b{font-size:15px} .pop .k{color:#666;display:inline-block;width:78px}
+ .missing{color:#666;font-size:12px;max-width:260px}
+</style></head><body><div id="map"></div>
+<div id="title" class="box"></div><div id="legend" class="box"></div>
+<script>
+const D = __DATA__;
+const COL = {self:"#7c3aed", repeater:"#2563eb", room:"#ea580c", companion:"#16a34a", sensor:"#64748b"};
+const snrCol = s => s >= 5 ? "#16a34a" : s > 0 ? "#ca8a04" : "#dc2626";
+const map = L.map("map");
+// tile.openstreetmap.org and CARTO refuse pages opened from a file (Firefox); these allow it.
+// Default: OpenStreetMap France's server, current OpenStreetMap data (Esri's streets are older)
+const esri = (svc, label) => L.tileLayer(
+  `https://server.arcgisonline.com/ArcGIS/rest/services/${svc}/MapServer/tile/{z}/{y}/{x}`,
+  {maxZoom: 19, attribution: label});
+const osm = L.tileLayer("https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png",
+  {maxZoom: 19, subdomains: "abc",
+   attribution: "&copy; OpenStreetMap contributors, tiles: OSM France / Humanitarian OSM Team"}).addTo(map);
+const streets = esri("World_Street_Map", "Tiles &copy; Esri, HERE, Garmin, OpenStreetMap contributors");
+const satellite = esri("World_Imagery", "Imagery &copy; Esri, Maxar, Earthstar Geographics");
+const topo = L.tileLayer("https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
+  {maxZoom: 17, subdomains: "abc",
+   attribution: "&copy; OpenStreetMap contributors, SRTM | style &copy; OpenTopoMap (CC-BY-SA)"});
+L.control.layers({"OpenStreetMap (newest streets)": osm, "Satellite": satellite,
+                  "Terrain (hills)": topo, "Esri streets": streets}, null,
+                 {position: "topright"}).addTo(map);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text; return e; };   // textContent: names come off the radio
+const ago = t => { if (!t) return "never"; const s = Date.now() / 1000 - t;
+  return s < 120 ? "just now" : s < 7200 ? Math.round(s / 60) + " min ago" :
+         s < 172800 ? Math.round(s / 3600) + " h ago" : Math.round(s / 86400) + " days ago"; };
+const pts = [], byKey = {};
+for (const n of D.nodes) {
+  byKey[n.key] = n;
+  const m = L.circleMarker([n.lat, n.lon], {radius: n.kind === "self" ? 9 : 8, color: "#fff", weight: 2,
+             fillColor: COL[n.kind] || "#64748b", fillOpacity: 1}).addTo(map);
+  const p = el("div", "pop"); p.append(el("b", "", n.name), el("br"));
+  const row = (k, v) => { if (v === null || v === undefined || v === "") return;
+    p.append(el("span", "k", k), document.createTextNode(v), el("br")); };
+  row("type", n.kind === "self" ? "this companion" : n.kind);
+  if (n.kind !== "self") row("last heard", ago(n.heard));
+  row("battery", n.bat); row("distance", n.dist); row("route", n.route);
+  m.bindPopup(p); n.marker = m;
+  pts.push([n.lat, n.lon]);
+}
+// labels: nodes that sit close together on screen share one label, one name per line;
+// regrouped on every zoom
+function relabel() {
+  for (const n of D.nodes) n.marker.unbindTooltip();
+  const px = n => map.latLngToContainerPoint([n.lat, n.lon]);
+  const groups = [];
+  for (const n of D.nodes) {
+    const p = px(n);
+    const g = groups.find(g => g.some(o => { const q = px(o); return Math.abs(q.y - p.y) < 22 && Math.abs(q.x - p.x) < 140; }));
+    g ? g.push(n) : groups.push([n]);
+  }
+  for (const g of groups) {
+    const t = el("div"); g.forEach((n, i) => { if (i) t.append(el("br")); t.append(document.createTextNode(n.name)); });
+    g[0].marker.bindTooltip(t, {permanent: groups.length <= 15, direction: "right", offset: [8, 0]});
+    g.slice(1).forEach(n => n.marker.bindTooltip(el("span", "", n.name)));
+  }
+}
+map.on("zoomend", relabel);
+for (const l of D.links) {
+  const a = byKey[l.a], b = byKey[l.b]; if (!a || !b) continue;
+  L.polyline([[a.lat, a.lon], [b.lat, b.lon]], {color: snrCol(l.snr), weight: 3, opacity: .8,
+    dashArray: l.old ? "6 6" : null}).bindTooltip(el("span", "", `${a.name} hears ${b.name}: SNR ${l.snr.toFixed(1)}`
+    + (l.old ? " (old)" : ""))).addTo(map);
+}
+for (const w of D.walk) {
+  L.circleMarker([w.lat, w.lon], {radius: 5, color: "#000", weight: 1, fillColor: w.snr === null ? "#999" :
+    snrCol(w.snr), fillOpacity: .9}).bindTooltip(el("span", "", `walk test ${w.time}: SNR ${w.snr ?? "?"}, ${w.hops}`)).addTo(map);
+  pts.push([w.lat, w.lon]);
+}
+if (pts.length) map.fitBounds(pts, {padding: [60, 60], maxZoom: 18}); else map.setView([0, 0], 2);
+relabel();
+document.getElementById("title").textContent = D.title;
+const lg = document.getElementById("legend");
+for (const [k, label] of [["self", "this companion"], ["repeater", "repeater"], ["room", "room server"],
+                          ["companion", "companion"]]) {
+  if (!D.nodes.some(n => n.kind === k)) continue;
+  const d = el("div"); const s = el("span", "dot"); s.style.background = COL[k]; d.append(s, label); lg.append(d);
+}
+if (D.links.length) for (const [c, label] of [["#16a34a", "link SNR 5+ (good)"], ["#ca8a04", "link SNR 0-5"],
+                                               ["#dc2626", "link SNR below 0"]]) {
+  const d = el("div"); const s = el("span", "line"); s.style.background = c; d.append(s, label); lg.append(d);
+}
+if (D.walk.length) lg.append(el("div", "", "small dots: walk tests (colour = SNR)"));
+if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing.join(", ")));
+</script></body></html>
+"""
+
+    async def cmd_map(self, arg):
+        """/map [all]: repeaters and rooms (all: companions too) on a map in the browser."""
+        await self.mc.ensure_contacts(follow=True)
+        show_all = arg.strip().lower() == "all"
+        kinds = {1: "companion", 2: "repeater", 3: "room", 4: "sensor"}
+        me = self.mc.self_info or {}
+        has_me = bool(me.get("adv_lat") or me.get("adv_lon"))
+        bat = {n: r[-1][1] for n, r in self.battery_readings().items() if r}
+        nodes, missing = [], []
+        if has_me:
+            nodes.append({"key": me.get("public_key", "self"), "name": me.get("name", "this companion"),
+                          "kind": "self", "lat": me["adv_lat"], "lon": me["adv_lon"]})
+        else:
+            missing.append(f"{me.get('name', 'this companion')} (set with /location)")
+        for c in sorted(self.mc.contacts.values(), key=lambda c: c["adv_name"].lower()):
+            if c.get("type") not in (2, 3) and not show_all:
+                continue
+            if not self.has_loc(c):
+                missing.append(c["adv_name"])
+                continue
+            n = {"key": c["public_key"], "name": c["adv_name"], "kind": kinds.get(c.get("type"), "node"),
+                 "lat": c["adv_lat"], "lon": c["adv_lon"], "heard": self.last_heard(c) or None,
+                 "route": self.route(c)}
+            if c["adv_name"] in bat:
+                mv = bat[c["adv_name"]]
+                n["bat"] = f"{mv / 1000:.2f} V (~{battery_pct(mv)}%)"
+            if has_me:
+                d = self.distance_m(me["adv_lat"], me["adv_lon"], c["adv_lat"], c["adv_lon"])
+                n["dist"] = (f"{d:.0f} m" if d < 1000 else f"{d / 1000:.1f} km") + " " + \
+                    bearing_text(me["adv_lat"], me["adv_lon"], c["adv_lat"], c["adv_lon"])
+            nodes.append(n)
+        # who hears whom: the latest /neighbors answer of each repeater, from the log
+        latest = {}
+        try:
+            with open(self.log_file or DEFAULT_LOG_FILE, encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    mt = re.match(r"^(\S+ \S+)\s+STAT\s+neighbors\s+(.+?): (.*)$", line.rstrip("\n"))
+                    if mt:
+                        latest[mt.group(2)] = (mt.group(1), mt.group(3))
+        except OSError:
+            pass
+        by_name = {c["adv_name"]: c for c in self.mc.contacts.values()}
+        links, now = [], time.time()
+        for name, (when, rest) in latest.items():
+            a = by_name.get(name)
+            if not a:
+                continue
+            old = now - time.mktime(time.strptime(when, "%Y-%m-%d %H:%M:%S")) > 7 * 86400
+            for item in rest.split():
+                pref, _, snr = item.partition(":")
+                b = next((c for c in self.mc.contacts.values()
+                          if c["public_key"].startswith(pref.lower())), None)
+                try:
+                    snr = float(snr)
+                except ValueError:
+                    continue
+                if b and b.get("type") == 2:        # repeaters only track repeaters (see /neighbors)
+                    links.append({"a": a["public_key"], "b": b["public_key"], "snr": snr, "old": old})
+        walk = []
+        try:
+            with open(self.BOT_FILE, encoding="utf-8", newline="") as f:
+                for r in csv.DictReader(f):
+                    try:
+                        lat, lon = float(r["lat"]), float(r["lon"])
+                    except (ValueError, TypeError, KeyError):
+                        continue
+                    snr = float(r["snr"]) if r.get("snr") else None
+                    hops = "direct" if r.get("hops") == "0" else f"{r.get('hops') or '?'} hops"
+                    walk.append({"lat": lat, "lon": lon, "snr": snr, "time": r.get("time", ""), "hops": hops})
+        except OSError:
+            pass
+        shown = len(nodes) - (1 if has_me else 0)
+        if not nodes:
+            info("nothing to map: no repeater or room has shared its position" +
+                 (f" ({', '.join(missing)})" if missing else ""))
+            return
+        data = {"title": f"Mesh map, {time.strftime('%b %d %H:%M')}: {shown} "
+                         f"{'nodes' if show_all else 'repeaters and rooms'}",
+                "nodes": nodes, "links": links, "walk": walk, "missing": missing}
+        js = json.dumps(data).replace("</", "<\\/")            # can't close the <script> early
+        try:
+            fd = os.open(self.MAP_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # has positions
+            with open(fd, "w", encoding="utf-8") as f:
+                f.write(self.MAP_HTML.replace("__DATA__", js))
+        except OSError as e:
+            info(f"{RED}couldn't write the map: {e}")
+            return
+        info(f"map of {shown} node{'s' if shown != 1 else ''}, {len(links)} link{'s' if len(links) != 1 else ''}"
+             + (f", {len(walk)} walk tests" if walk else "") + f": {self.MAP_FILE}")
+        if missing:
+            info(f"{DIM}no position shared by: {', '.join(missing)}{RESET}")
+        if shutil.which("xdg-open"):
+            try:
+                await asyncio.create_subprocess_exec("xdg-open", self.MAP_FILE,
+                                                     stdout=asyncio.subprocess.DEVNULL,
+                                                     stderr=asyncio.subprocess.DEVNULL)
+            except OSError:
+                pass
+
+    async def cmd_trend(self, arg):
+        """/trend [name] [post [room]]: battery trend from the logged checks, optionally posted."""
+        words = arg.split()
+        post_at = next((i for i, w in enumerate(words) if w.lower() == "post"), None)
+        room_arg = " ".join(words[post_at + 1:]) if post_at is not None else ""
+        name = " ".join(words[:post_at] if post_at is not None else words)
+        room = None
+        if post_at is not None:
+            room = self.pick_room(room_arg, "/trend [name] post [room]")
+            if not room:
+                return
+        if name:
+            targets = self.repeaters_matching(name)
+            if len(targets) != 1:
+                info("matches: " + ", ".join(c["adv_name"] for c in targets) if targets
+                     else f"no repeater or room matching '{name}'")
+                return
+            c = targets[0]
+            info(f"getting a fresh battery reading from {c['adv_name']}...")
+            st, err = await self.get_status(c)            # logged, so it joins the readings
+            if st:
+                self.log("STAT", "health", c["adv_name"],
+                         f"bat {st['bat']} mV, up {st['uptime']} s, noise {st['noise_floor']}, "
+                         f"snr {st['last_snr']}, queue {st['tx_queue_len']}")
+            else:
+                info(f"{YELLOW}{c['adv_name']}: {err}; using the saved readings only")
+            names = [c["adv_name"]]
+        else:
+            names = None
+        data = self.battery_readings()
+        if names is None:                                # nodes as named now (renamed ones drop out)
+            current = {c["adv_name"] for c in self.mc.contacts.values() if c.get("type") in (2, 3)}
+            names = sorted((n for n in data if n in current), key=str.lower)
+        rows = []
+        for n in names:
+            tr = self.battery_trend(data.get(n, []))
+            if not tr:
+                info(f"{n}: not enough battery readings yet (run /health now and then; "
+                     "each check is saved and used here)")
+                continue
+            rows.append((n, tr))
+            print(f"   {BOLD}{n}{RESET}  {DIM}{tr['n']} readings since "
+                  f"{time.strftime('%b %d %H:%M', time.localtime(tr['since']))}, "
+                  f"range {tr['low'] / 1000:.2f}-{tr['high'] / 1000:.2f} V{RESET}")
+            print(f"      {self.trend_text(n, tr)}")
+        if not rows or room is None:
+            if rows:
+                print(f"   {DIM}(% from voltage is rough; '/trend {name + ' ' if name else ''}post' "
+                      f"shares this in TTRoom){RESET}")
+            return
+        if len(rows) == 1:
+            posts = [fit(f"Battery trend {time.strftime('%b %d')}: " + self.trend_text(*rows[0]))]
+        else:
+            posts = self.pack_posts(f"Battery trend {time.strftime('%b %d %H:%M')}: ",
+                                    [self.trend_text(n, tr, short=True) for n, tr in rows])
+        await self.post_to_room(room, posts, "battery trend")
+
+    async def cmd_health(self, query):
+        if query:
+            targets = self.repeaters_matching(query)
+        else:
+            targets = self.health_targets()
+        if not targets:
+            info("no repeaters to check. Use /health <name>.")
+            return
+        info(f"checking {len(targets)} repeater{'s' if len(targets) != 1 else ''}...")
+        print(f"   {DIM}{'name':<24} {'battery':<16} {'uptime':>8} {'noise':>6} "
+              f"{'last SNR':>8} {'queue':>5}  route{RESET}")
+        try:
+            for c in targets:
+                st, err = await self.get_status(c)
+                name = c["adv_name"][:24]
+                if not st:
+                    print(f"   {name:<24} {RED}{err}{RESET}")
+                    continue
+                noise = st["noise_floor"]
+                noise_c = RED if noise > -95 else ""
+                q = st["tx_queue_len"]
+                q_c = RED if q >= 5 else (YELLOW if q > 0 else "")
+                print(f"   {name:<24} {bat_text(st['bat'])}  {uptime_text(st['uptime']):>8} "
+                      f"{noise_c}{noise:>6}{RESET} {st['last_snr']:>8.1f} {q_c}{q:>5}{RESET}  "
+                      f"{DIM}{self.route(c)}{RESET}")
+                self.log("STAT", "health", c["adv_name"],
+                         f"bat {st['bat']} mV, up {st['uptime']} s, noise {noise}, snr {st['last_snr']}, "
+                         f"queue {q}")
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            info("health check interrupted")
+
+    async def ask(self, question, is_password=False):
+        """One-off question at the prompt. prompt_toolkit keeps options passed to
+        prompt_async (like is_password) for every later prompt, so reset them after."""
+        self.asking = True
+        try:
+            return await self.prompt_session.prompt_async(question, is_password=is_password)
+        finally:
+            self.asking = False
+            self.prompt_session.is_password = False
+
+    async def _prompt_password(self, label):
+        if self.prompt_session is None:
+            return None
+        try:
+            return await self.ask(label, is_password=True)
+        except (EOFError, KeyboardInterrupt):
+            return None
+
+    async def cmd_admin(self, arg):
+        name, password = self.split_name_password(arg, room_only=False)
+        targets = self.repeaters_matching(name)
+        if len(targets) != 1:
+            info("matches: " + ", ".join(c["adv_name"] for c in targets) if targets
+                 else f"no repeater matching '{name}'")
+            return
+        c = targets[0]
+        key = c["public_key"]
+        if password is None and not self.has_saved_password(c):
+            cached = self.sessions.get(key)
+            if not (cached and cached["admin"]):
+                entered = await self._prompt_password(f"Admin password for {c['adv_name']} (Enter for guest): ")
+                if entered:
+                    password = entered
+                elif entered is None:
+                    info(f"no saved password for {c['adv_name']}; trying guest login "
+                         f"(use /admin {c['adv_name']} <password> for admin rights)")
+        ok, _ = await self.login(c, password, require_admin=True)
+        if ok:
+            if not self.sessions.get(key, {}).get("admin"):
+                info(f"{RED}logged in to {c['adv_name']} as a guest only{RESET}{YELLOW}: it won't answer "
+                     f"commands. Use /admin {c['adv_name']} <admin password>.")
+                return
+            self.admin_key = key
+            self.invalidate_ui()
+            info(f"admin session on {c['adv_name']}. Type repeater commands (Tab completes); /done to leave.")
+
+    def cmd_retries(self, arg):
+        """Show or set how many times a private message is tried: /retries [direct] [flood]."""
+        if arg:
+            parts = arg.split()
+            try:
+                direct = int(parts[0])
+                flood = int(parts[1]) if len(parts) > 1 else self.retries["flood"]
+            except ValueError:
+                info("usage: /retries <direct 1-8> [flood 0-5]   e.g. /retries 4 3")
+                return
+            if not (1 <= direct <= 8 and 0 <= flood <= 5):
+                info("direct must be 1-8 and flood 0-5 (each flood retry is repeated by every repeater)")
+                return
+            self.retries = {"direct": direct, "flood": flood}
+            self.settings["retries"] = self.retries
+            save_settings(self.settings)
+        d, f = self.retries["direct"], self.retries["flood"]
+        info(f"private messages: up to {d} attempt{'s' if d != 1 else ''} along a saved path, then "
+             + (f"{f} by flood" if f else "no flood fallback")
+             + f" ({d + f} total). With no saved path: {max(1, f)} flood attempt{'s' if max(1, f) != 1 else ''}."
+             + (" Saved." if arg else ""))
+
+    async def cmd_room(self, arg):
+        """Log in to a room server and make it the current chat."""
+        name, password = self.split_name_password(arg, room_only=True)
+        targets = [c for c in self.repeaters_matching(name) if c.get("type") == 3]
+        if len(targets) != 1:
+            info("matches: " + ", ".join(c["adv_name"] for c in targets) if targets
+                 else f"no room server matching '{name}'")
+            return
+        c = targets[0]
+        ok, responded = await self.login(c, password, force=True)
+        if not ok and responded and password is None and not self.has_saved_password(c):
+            entered = await self._prompt_password(f"Room password for {c['adv_name']}: ")
+            if entered:
+                ok, _ = await self.login(c, entered)
+        if ok:
+            self.set_target(("dm", c["public_key"]))
+            info(f"in room {c['adv_name']}. Posts are stored for members who are offline; "
+                 "new posts from others will show here.")
+
+    async def _watch_admin_reply(self, key, name, fut):
+        try:
+            await asyncio.wait_for(asyncio.shield(fut), timeout=ADMIN_REPLY_TIMEOUT)
+        except asyncio.TimeoutError:
+            self.sessions.pop(key, None)
+            info(f"{YELLOW}no reply from {name} after {ADMIN_REPLY_TIMEOUT:.0f}s "
+                 f"(session may have expired; try /admin {name} again)")
+        finally:
+            waiters = self._admin_waiters.get(key)
+            if waiters and fut in waiters:
+                waiters.remove(fut)
+                if not waiters:
+                    self._admin_waiters.pop(key, None)
+
+    async def send_admin(self, line):
+        c = self.admin_contact()
+        if not c:
+            info(f"{RED}admin target no longer in contacts")
+            self.admin_key = None
+            self.invalidate_ui()
+            return
+        key, name = c["public_key"], c["adv_name"]
+        shown = line if "password" not in line.lower() else \
+            line.split()[0] + (" " + line.split()[1] if line.split()[0] == "set" and len(line.split()) > 1 else "") + " ********"
+        self.log("OUT", "admin", f"me -> {name}", shown)
+        fut = asyncio.get_running_loop().create_future()
+        self._admin_waiters.setdefault(key, []).append(fut)
+        ev = await self.mc.commands.send_cmd(c, line)
+        if ev.type == EventType.ERROR:
+            self._admin_waiters[key].remove(fut)
+            info(f"{RED}command not sent: {ev.payload}")
+            return
+        self.spawn(self._watch_admin_reply(key, name, fut))
+
+    # ---------- outgoing chat ----------
+    async def send_dm(self, contact, text):
+        """Send a private message, serialized per contact, retrying along the saved path
+        and then by flood, and report each retry."""
+        key = contact["public_key"]
+        lock = self._dm_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            contact = self.mc.contacts.get(key, contact)
+            name = contact["adv_name"]
+            self.log("OUT", "DM", f"me -> {name}", text)
+            direct_max, flood_max = self.retries["direct"], self.retries["flood"]
+            timestamp = int(time.time())          # same on every attempt; the attempt number differs
+            sent_codes, early_acks = set(), set()
+            sent_at, acked_at = {}, [None]
+            acked = asyncio.get_running_loop().create_future()
+
+            def on_ack(event):
+                code = event.attributes.get("code")
+                if code in sent_codes:
+                    if not acked.done():
+                        acked_at[0] = time.monotonic()
+                        acked.set_result(code)
+                else:
+                    early_acks.add(code)          # ack arrived before we recorded its code
+
+            sub = self.mc.dispatcher.subscribe(EventType.ACK, on_ack)
+            attempts = flood_attempts = 0
+            flood = False
+            total = None                          # decided by the first attempt's route
+            try:
+                while not acked.done() and (total is None or attempts < total):
+                    # switch from the saved path to flood once the direct attempts are used up
+                    if not flood and attempts >= direct_max:
+                        if flood_max == 0:
+                            break
+                        rp = await self.mc.commands.reset_path(contact)
+                        if rp.type != EventType.ERROR:
+                            contact["out_path"], contact["out_path_len"] = "", -1
+                            self.invalidate_ui()
+                            info(f"{name}: no confirmation along the saved path, switching to flood")
+                        else:
+                            info(f"{YELLOW}{name}: couldn't switch to flood, retrying along the saved path")
+                    if flood and flood_attempts >= max(1, flood_max):
+                        break
+                    ev = await self.mc.commands.send_msg(contact, text, timestamp, attempt=attempts)
+                    if ev.type == EventType.ERROR:
+                        info(f"{RED}{name}: companion refused to send ({ev.payload})")
+                        break
+                    flood = ev.payload.get("type") == 1
+                    if total is None:             # no saved path -> flood only; else path then flood
+                        total = max(1, flood_max) if flood else direct_max + flood_max
+                    if attempts > 0:
+                        how = "by flood" if flood else "along saved path"
+                        info(f"{DIM}{name}: retry {attempts + 1}/{total} {how}...")
+                    code = ev.payload["expected_ack"].hex()
+                    sent_codes.add(code)
+                    sent_at[code] = time.monotonic()
+                    if code in early_acks and not acked.done():
+                        acked_at[0] = time.monotonic()
+                        acked.set_result(code)
+                    wait = ev.payload.get("suggested_timeout", 5000) / 1000 * 1.2
+                    await asyncio.wait([acked], timeout=wait)
+                    attempts += 1
+                    if flood:
+                        flood_attempts += 1
+            finally:
+                sub.unsubscribe()
+
+            tries = f" after {attempts} attempt{'s' if attempts != 1 else ''}" if attempts > 1 else ""
+            if acked.done():
+                info(f"{GREEN}delivered to {name} ✓{tries}")
+                self.log("--", "DM", f"me -> {name}", f"(delivered{tries})")
+            else:
+                info(f"{RED}no delivery confirmation from {name}{tries}{RESET}{YELLOW} "
+                     "(it may still have arrived, or their companion is off)")
+                self.log("--", "DM", f"me -> {name}", f"(no delivery confirmation{tries})")
+            code = acked.result() if acked.done() else None
+            return {"delivered": acked.done(), "attempts": attempts, "flood": flood,
+                    "rtt": (acked_at[0] - sent_at[code]) if code in sent_at and acked_at[0] else None}
+
+    async def send_channel(self, idx, text):
+        self.log("OUT", f"#{self.channels[idx].lstrip('#')}", "me", text)
+        ev = await self.mc.commands.send_chan_msg(idx, text)
+        if ev.type == EventType.ERROR:
+            info(f"{RED}channel send failed: {ev.payload}")
+
+    # ---------- commands ----------
+    def split_contact_and_rest(self, arg):
+        """Split '<contact name with spaces> [more words]' by the longest whole name that
+        matches a contact exactly. Returns (contact, rest) or (None, None)."""
+        words = arg.split()
+        by_name = {c["adv_name"].lower(): c for c in self.mc.contacts.values()}
+        for n in range(len(words), 0, -1):
+            c = by_name.get(" ".join(words[:n]).lower())
+            if c:
+                return c, " ".join(words[n:])
+        return None, None
+
+    def find_contact(self, query):
+        q = query.lower()
+        contacts = list(self.mc.contacts.values())
+        exact = [c for c in contacts if c["adv_name"].lower() == q]
+        if exact:
+            return exact[0]
+        partial = [c for c in contacts if q in c["adv_name"].lower()]
+        if len(partial) == 1:
+            return partial[0]
+        if partial:
+            info("matches: " + ", ".join(c["adv_name"] for c in partial))
+        else:
+            info(f"no contact matching '{query}'")
+        return None
+
+    def find_channel(self, query):
+        if query.isdigit() and int(query) in self.channels:
+            return int(query)
+        q = query.lower().lstrip("#")
+        for idx, name in self.channels.items():
+            if q in name.lower().lstrip("#"):
+                return idx
+        info(f"no channel matching '{query}'")
+        return None
+
+    def recent_log_lines(self, target=None, limit=15):
+        if not self.log_file or not os.path.exists(self.log_file):
+            return []
+        needles = None
+        if target is not None:
+            kind, val = target
+            if kind == "ch":
+                ch = self.channels.get(val, f"ch{val}").lstrip("#")
+                needles = (f" #{ch} ",)
+            else:
+                c = self.dm_contact(val)
+                if c:
+                    cname = c["adv_name"]
+                    if c.get("type") == 3:
+                        needles = (f" room {cname}", f"me -> {cname}:")
+                    else:
+                        needles = (f" DM                 {cname}", f" DM                 me -> {cname}:")
+        try:
+            with open(self.log_file, encoding="utf-8") as f:
+                lines = [ln.rstrip("\n") for ln in f]
+        except OSError:
+            return []
+        if needles:
+            lines = [ln for ln in lines if any(n in ln for n in needles)]
+        return lines[-limit:]
+
+    def cmd_history(self, arg):
+        limit = 15
+        if arg:
+            if not arg.isdigit() or int(arg) < 1:
+                info("usage: /history [count]")
+                return
+            limit = min(200, int(arg))
+        lines = self.recent_log_lines(self.target, limit)
+        if not lines:
+            info("no matching log history")
+            return
+        for ln in lines:
+            print(f"   {DIM}{ln}{RESET}")
+
+    def cmd_adverts(self, arg):
+        if not arg:
+            info(f"showing adverts from other nodes: {self.adverts}  "
+                 "(/showadverts all|new|off; to send your own, /advert)")
+            return
+        mode = arg.lower()
+        if mode not in ("all", "new", "off"):
+            info("usage: /showadverts [all|new|off]   (to send your own advert: /advert)")
+            return
+        self.adverts = mode
+        self.settings["adverts"] = mode
+        save_settings(self.settings)
+        self.invalidate_ui()
+        info(f"showing adverts from other nodes: {mode} (saved)")
+
+    async def cmd_add(self, arg):
+        pending = getattr(self.mc, "pending_contacts", {})
+        if not arg:
+            if not pending:
+                info("no pending contacts")
+                return
+            for key, c in pending.items():
+                kind = CONTACT_TYPES.get(c.get("type"), "?")
+                print(f"   {c.get('adv_name', '?'):<28} {DIM}{kind:<9} {key[:16]}{RESET}")
+            return
+        q = arg.lower()
+        matches = [(k, c) for k, c in pending.items()
+                   if q in c.get("adv_name", "").lower() or k.lower().startswith(q)]
+        if len(matches) != 1:
+            info("matches: " + ", ".join(c.get("adv_name", k[:12]) for k, c in matches) if matches
+                 else f"no pending contact matching '{arg}'")
+            return
+        key, c = matches[0]
+        ev = await self.mc.commands.add_contact(c)
+        if ev.type == EventType.ERROR:
+            info(f"{RED}failed to add {c.get('adv_name', key[:12])}: {ev.payload}")
+            return
+        self.mc.pop_pending_contact(key)
+        await self.mc.ensure_contacts(follow=True)
+        info(f"{GREEN}added contact {c.get('adv_name', key[:12])}")
+
+    async def cmd_remove(self, arg):
+        c = self.find_contact(arg)
+        if not c:
+            return
+        name, key = c["adv_name"], c["public_key"]
+        if self.prompt_session is not None:
+            try:
+                ans = await self.ask(f"Remove contact '{name}'? [y/N] ")
+            except (EOFError, KeyboardInterrupt):
+                return
+            if ans.strip().lower() not in ("y", "yes"):
+                info("cancelled")
+                return
+        ev = await self.mc.commands.remove_contact(c)
+        if ev.type == EventType.ERROR:
+            info(f"{RED}failed to remove {name}: {ev.payload}")
+            return
+        self.mc.contacts.pop(key, None)
+        self.sessions.pop(key, None)
+        if self.target == ("dm", key):
+            self.target = None
+        if self.admin_key == key:
+            self.admin_key = None
+        self.invalidate_ui()
+        info(f"removed contact {name}")
+
+    def cmd_back(self):
+        if self.last_dm_key and self.dm_contact(self.last_dm_key) and self.target != ("dm", self.last_dm_key):
+            c = self.dm_contact(self.last_dm_key)
+            self.set_target(("dm", c["public_key"]))
+            info(f"chatting with {c['adv_name']} ({CONTACT_TYPES.get(c['type'], '?')}, {self.route(c)})")
+            return
+        if self.prev_target is not None:
+            kind, val = self.prev_target
+            if kind == "ch" and val in self.channels:
+                self.set_target(self.prev_target)
+                info(f"chatting on channel {val}: {self.channels[val]}")
+                return
+            if kind == "dm" and self.dm_contact(val):
+                c = self.dm_contact(val)
+                self.set_target(self.prev_target)
+                info(f"chatting with {c['adv_name']} ({CONTACT_TYPES.get(c['type'], '?')}, {self.route(c)})")
+                return
+        info("no previous chat or recent DM to switch to")
+
+    def prompt_text(self):
+        adm = self.admin_contact()
+        if adm is not None:
+            return f"admin@{adm['adv_name']} > "
+        if self.target is None:
+            return "(no chat - /to <name> or /ch <n>) > "
+        kind, val = self.target
+        if kind == "ch":
+            return f"#{self.channels.get(val, f'ch{val}')} > "
+        c = self.dm_contact(val)
+        if c is None:
+            return "(contact removed) > "
+        if c.get("type") == 3:
+            return f"room:{c['adv_name']} > "
+        return f"@{c['adv_name']} > "
+
+    def rprompt_text(self):
+        try:
+            text = get_app().current_buffer.text
+        except Exception:
+            return ""
+        if not text or text.lstrip().startswith("/") or self.admin_key is not None or self.target is None:
+            return ""
+        used = len(text.encode())
+        limit = self.effective_max_bytes()
+        if used > limit:
+            return HTML(f"<ansired><b>{used}/{limit} B</b></ansired>")
+        color = "ansiyellow" if used > limit - 20 else "ansibrightblack"
+        return HTML(f"<{color}>{used}/{limit} B</{color}>")
+
+    def toolbar_text(self):
+        ble = "<ansigreen>BLE:ok</ansigreen>" if self.connected else "<ansired>BLE:disconnected</ansired>"
+        parts = [ble]
+        vs = self.voice.state
+        if vs == "listening":
+            bar = "#" * round(self.voice.level * 10)
+            parts.append(f"<ansired>REC [{bar:<10}] speak; pause or press Enter to finish</ansired>")
+        elif vs == "transcribing":
+            parts.append("<ansiyellow>transcribing...</ansiyellow>")
+        elif vs == "loading":
+            parts.append("<ansiyellow>loading voice model...</ansiyellow>")
+        adm = self.admin_contact()
+        if adm is not None:
+            parts.append(f"<ansicyan>admin:{escape(adm['adv_name'])} ({escape(self.route(adm))})</ansicyan>")
+        elif self.target is not None:
+            kind, val = self.target
+            if kind == "ch":
+                parts.append(f"#{escape(self.channels.get(val, f'ch{val}'))}")
+            else:
+                c = self.dm_contact(val)
+                if c:
+                    parts.append(f"@{escape(c['adv_name'])} ({escape(self.route(c))})")
+        if self.bot_on:
+            parts.append("<ansigreen>bot:on</ansigreen>")
+        unread_total = sum(self.unread.values())
+        if unread_total:
+            parts.append(f"<ansiyellow>unread:{unread_total} (/back)</ansiyellow>")
+        parts.append(f"show adverts:{escape(self.adverts)}")
+        return HTML("  |  ".join(parts))
+
+    async def handle(self, line):
+        line = line.strip()
+        if not line:
+            if self.voice.state == "listening":
+                self.voice.stop()
+            return True
+        if line.startswith("/"):
+            cmd, _, arg = line.partition(" ")
+            arg = arg.strip()
+            if cmd in ("/quit", "/q", "/exit"):
+                return False
+            elif cmd == "/to" and arg:
+                c = self.find_contact(arg)
+                if c:
+                    self.set_target(("dm", c["public_key"]))
+                    info(f"chatting with {c['adv_name']} ({CONTACT_TYPES.get(c['type'], '?')}, "
+                         f"{self.route(c)})")
+            elif cmd == "/ch" and arg:
+                idx = self.find_channel(arg)
+                if idx is not None:
+                    self.set_target(("ch", idx))
+                    info(f"chatting on channel {idx}: {self.channels[idx]}")
+            elif cmd == "/back":
+                self.cmd_back()
+            elif cmd == "/contacts":
+                for c in sorted(self.mc.contacts.values(), key=lambda c: c["adv_name"].lower()):
+                    print(f"   {c['adv_name']:<30} {DIM}{CONTACT_TYPES.get(c['type'], '?')}{RESET}")
+            elif cmd == "/channels":
+                for idx, name in self.channels.items():
+                    print(f"   {idx}: {name}")
+            elif cmd == "/flood":
+                c = self.current_dm_contact()
+                if c:
+                    await self._reset_contact_path(c)
+                else:
+                    info("/flood only applies to a contact chat")
+            elif cmd == "/heard":
+                await self.show_heard(arg)
+            elif cmd == "/analyze":
+                await self.cmd_analyze(arg)
+            elif cmd == "/info" and arg:
+                await self.cmd_info(arg)
+            elif cmd == "/trace":
+                await self.cmd_trace(arg)
+            elif cmd == "/bestpath":
+                await self.cmd_bestpath(arg)
+            elif cmd == "/path":
+                await self.cmd_path(arg)
+            elif cmd in ("/refresh", "/r"):
+                n = await self.fetch_stored()
+                info(f"{n} stored message{'s' if n != 1 else ''} fetched" if n else "no stored messages")
+            elif cmd == "/history":
+                self.cmd_history(arg)
+            elif cmd in ("/showadverts", "/adverts"):    # /adverts: old name
+                self.cmd_adverts(arg)
+            elif cmd == "/add":
+                await self.cmd_add(arg)
+            elif cmd == "/remove" and arg:
+                await self.cmd_remove(arg)
+            elif cmd == "/bat" and arg:
+                await self.cmd_bat(arg)
+            elif cmd == "/health":
+                await self.cmd_health(arg)
+            elif cmd == "/admin" and arg:
+                await self.cmd_admin(arg)
+            elif cmd == "/retries":
+                self.cmd_retries(arg)
+            elif cmd == "/room" and arg:
+                await self.cmd_room(arg)
+            elif cmd == "/done":
+                adm = self.admin_contact()
+                if adm is not None:
+                    info(f"left admin session on {adm['adv_name']}")
+                    self.admin_key = None
+                    self.invalidate_ui()
+                else:
+                    info("not in an admin session")
+            elif cmd in ("/manage", "/contact"):
+                await self.cmd_manage(arg)
+            elif cmd == "/ping" and arg:
+                c = self.find_contact(arg)
+                if c:
+                    await self.ping(c)
+            elif cmd == "/telemetry":
+                if arg:
+                    c = self.find_contact(arg)
+                    if c:
+                        await self.telemetry(c)
+                else:
+                    await self.telemetry()
+            elif cmd in ("/neighbors", "/neighbours"):
+                await self.cmd_neighbors(arg)
+            elif cmd == "/discover":
+                await self.cmd_discover(arg)
+            elif cmd == "/location":
+                await self.cmd_location(arg)
+            elif cmd in ("/companion", "/settings") and arg.lower() in ("key", "private key"):
+                await self.cmd_private_key()
+            elif cmd in ("/companion", "/settings") and arg.lower().split()[:1] == ["rxgain"]:
+                await self.cmd_rxgain(arg.split()[1:])
+            elif cmd in ("/companion", "/settings") and arg.lower().split()[:1] == ["agc"]:
+                await self.cmd_agc(arg.split()[1:])
+            elif cmd == "/notify":
+                self.cmd_notify(arg)
+            elif cmd == "/bot":
+                self.cmd_bot(arg)
+            elif cmd == "/report":
+                await self.cmd_report(arg)
+            elif cmd == "/trend":
+                await self.cmd_trend(arg)
+            elif cmd == "/map":
+                await self.cmd_map(arg)
+            elif cmd == "/update":
+                await self.cmd_update(arg)
+            elif cmd == "/version":
+                info(f"meshchat {VERSION} ({install_kind()} install); /update checks for a newer one")
+            elif cmd == "/advert":
+                await self.cmd_advert(arg)
+            elif cmd in ("/companion", "/settings"):
+                await self.cmd_companion()
+            elif cmd in ("/voice", "/."):
+                self.cmd_voice(arg)
+            elif cmd in ("/help", "/h", "/?"):
+                print(__doc__.split("Usage:")[1])
+            else:
+                info("unknown command or missing argument; /help for help")
+            return True
+
+        byte_len = len(line.encode())
+        if self.admin_key is not None:
+            if byte_len > MAX_BYTES:
+                info(f"{RED}command is {byte_len} bytes; max is {MAX_BYTES}. Not sent.")
+                return True
+            await self.send_admin(line)
+            return True
+        if self.target is None:
+            info("pick a chat first: /to <name> or /ch <n>")
+            return True
+        limit = self.effective_max_bytes()
+        if byte_len > limit:
+            info(f"{RED}message is {byte_len} bytes; max here is {limit}. Not sent.")
+            return True
+        kind, val = self.target
+        if kind == "dm":
+            c = self.dm_contact(val)
+            if not c:
+                info("current contact is no longer available")
+                return True
+            if c.get("type") == 2:
+                info("note: repeaters don't take chat messages (use /admin for repeater commands)")
+            elif c.get("type") == 3 and val not in self.sessions:
+                info("note: log in first with /room so the room accepts your post")
+            self.spawn(self.send_dm(c, line))
+        else:
+            self.spawn(self.send_channel(val, line))
+        return True
+
+
+async def scan_ble_devices(timeout=6):
+    """Nearby BLE devices; [] (with a notice) if Bluetooth isn't usable."""
+    from bleak import BleakScanner
+    try:
+        devices = await BleakScanner.discover(timeout=timeout)
+    except Exception as e:
+        info(f"{RED}Bluetooth scan failed: {e}")
+        return []
+    return [d for d in devices if d.name or d.address]
+
+
+async def bt_adapter_state():
+    """'ok', 'off', 'blocked', 'none' (no adapter), or 'unknown' (can't tell; just try)."""
+    out = await bluetoothctl("show")
+    if not out:
+        return "unknown"
+    if "No default controller" in out or "Controller" not in out:
+        return "none"
+    if "Powered: yes" in out:
+        return "ok"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "rfkill", "list", "bluetooth", stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL)
+        rf = (await asyncio.wait_for(proc.communicate(), 5))[0].decode(errors="replace")
+    except (OSError, asyncio.TimeoutError):
+        rf = ""
+    return "blocked" if "blocked: yes" in rf else "off"
+
+
+async def ensure_bluetooth():
+    """Wait until the computer's Bluetooth is usable, switching it on if it is off.
+    Returns False only if the user gives up (Ctrl+C)."""
+    told = None
+    while True:
+        state = await bt_adapter_state()
+        if state in ("ok", "unknown"):
+            if told:
+                info("Bluetooth is ready")
+            return True
+        if state in ("off", "blocked"):
+            if state == "blocked":
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        "rfkill", "unblock", "bluetooth",
+                        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                    await asyncio.wait_for(proc.wait(), 5)
+                except (OSError, asyncio.TimeoutError):
+                    pass
+            await bluetoothctl("power", "on")
+            await asyncio.sleep(1)
+            if await bt_adapter_state() == "ok":
+                info("Bluetooth was off; switched it on")
+                return True
+        if told != state:
+            told = state
+            why = {"none": "no Bluetooth adapter found (plug in a USB Bluetooth adapter, or "
+                           "check that Bluetooth is enabled in the BIOS)",
+                   "off": "Bluetooth is off and couldn't be switched on (turn it on in "
+                          "Bluetooth settings)",
+                   "blocked": "Bluetooth is disabled (airplane mode or the wireless switch); "
+                              "turn it on in Bluetooth settings"}[state]
+            info(f"{YELLOW}{why}. Waiting for Bluetooth... (Ctrl+C to quit)")
+        try:
+            await asyncio.sleep(3)
+        except asyncio.CancelledError:
+            return False
+
+
+async def voice_test(wav_path):
+    """--voice-test: check the microphone and speech recognition without a companion."""
+    voice = Voice()
+    if not await voice.load():
+        return
+    if wav_path:
+        import wave
+        import numpy as np
+        with wave.open(wav_path) as w:
+            rate, ch = w.getframerate(), w.getnchannels()
+            x = np.frombuffer(w.readframes(w.getnframes()), np.int16).reshape(-1, ch).mean(1)
+        x = np.interp(np.arange(0, len(x), rate / VOICE_RATE), np.arange(len(x)), x)
+        audio = x.astype(np.int16).tobytes()
+    else:
+        info("say something, then pause...")
+        audio = await voice.record(lambda: None)
+        if not audio:
+            info("didn't hear anything; check the microphone in Sound settings")
+            return
+    t0 = time.monotonic()
+    text = await voice.transcribe(audio)
+    info(f"heard: {text!r}  ({len(audio) / (VOICE_RATE * 2):.1f}s of audio, "
+         f"recognized in {time.monotonic() - t0:.1f}s)")
+
+
+async def find_companion():
+    """Scan for MeshCore companions; return the address of the one to use, or None."""
+    info("looking for a MeshCore companion over Bluetooth...")
+    devs = [d for d in await scan_ble_devices(timeout=8)
+            if (d.name or "").lower().startswith("meshcore")]
+    if not devs:
+        info(f"{RED}no MeshCore companion found. Is it switched on, nearby, and not "
+             "connected to a phone?")
+        return None
+    if len(devs) == 1:
+        return devs[0].address
+    for i, d in enumerate(devs, 1):
+        print(f"   {i}. {d.name}   {d.address}")
+    try:
+        pick = input("Which companion is yours? (number): ").strip()
+        return devs[int(pick) - 1].address
+    except (ValueError, IndexError, EOFError, KeyboardInterrupt):
+        return None
+
+
+async def bluetoothctl(*args, timeout=6):
+    """Run bluetoothctl (BlueZ) and return its output, or "" if it isn't available."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "bluetoothctl", *args, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, stdin=asyncio.subprocess.DEVNULL)
+    except OSError:
+        return ""
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+        return out.decode(errors="replace")
+    except asyncio.TimeoutError:
+        proc.kill()
+        return ""
+
+
+async def bt_mac_for(address):
+    """The Bluetooth MAC for an address or (part of) a device name, from BlueZ's device list."""
+    import re
+    if re.fullmatch(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}", address or ""):
+        return address.upper()
+    for line in (await bluetoothctl("devices")).splitlines():
+        m = re.search(r"Device ((?:[0-9A-F]{2}:){5}[0-9A-F]{2}) (.*)", line)
+        if m and address and address.lower() in m.group(2).lower():
+            return m.group(1)
+    return None
+
+
+async def bt_is_paired(mac):
+    """True/False from BlueZ, or None if it can't tell (unknown device, no bluetoothctl)."""
+    out = await bluetoothctl("info", mac) if mac else ""
+    if "Paired: yes" in out:
+        return True
+    if "Paired: no" in out:
+        return False
+    return None
+
+
+def bt_pair_blocking(mac, pin):
+    """Pair with a companion using its PIN, by driving bluetoothctl as its pairing agent.
+    Returns (ok, message). Runs in a thread (it blocks for up to ~45 s)."""
+    import pty
+    import re
+    import select
+    try:
+        pid, fd = pty.fork()
+    except OSError as e:
+        return False, str(e)
+    if pid == 0:
+        try:
+            os.execvp("bluetoothctl", ["bluetoothctl"])
+        finally:
+            os._exit(127)
+    buf = ""
+
+    def read(seconds):
+        nonlocal buf
+        end = time.time() + seconds
+        while time.time() < end:
+            r, _, _ = select.select([fd], [], [], 0.2)
+            if r:
+                try:
+                    buf += os.read(fd, 4096).decode(errors="replace")
+                except OSError:
+                    return
+
+    def send(line, wait=1.0):
+        os.write(fd, (line + "\n").encode())
+        read(wait)
+
+    def clean():
+        return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\r", "", buf)
+
+    try:
+        read(1)
+        send("agent off")
+        send("agent KeyboardDisplay")
+        send("default-agent")
+        send("scan le", 5)                 # the device must be seen before pairing
+        buf = ""
+        send(f"pair {mac}", 0.5)
+        answered, result = False, None
+        end = time.time() + 40
+        while time.time() < end and result is None:
+            read(0.5)
+            text = clean()
+            if not answered and re.search(r"Enter (passkey|PIN)", text):
+                os.write(fd, (str(pin) + "\n").encode())
+                answered = True
+            elif not answered and re.search(r"Confirm passkey", text):
+                os.write(fd, b"yes\n")
+                answered = True
+            if "Pairing successful" in text or "AlreadyExists" in text:
+                result = (True, "paired")
+            elif "Failed to pair" in text:
+                why = re.search(r"Failed to pair: (\S+)", text)
+                result = (False, why.group(1) if why else "failed")
+        if result is None:
+            result = (False, "timed out")
+        if result[0]:
+            send(f"trust {mac}")
+        send("scan off")
+        send("quit", 0.5)
+        return result
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+
+
+async def pair_companion(mac, pin=None):
+    """Pair with the companion, asking for the PIN shown on its screen if none was given."""
+    attempts = 1 if pin else 3
+    for _ in range(attempts):
+        if not pin:
+            try:
+                pin = (await asyncio.to_thread(
+                    input, f"PIN shown on the companion's screen (Enter for 123456): ")).strip()
+            except (EOFError, KeyboardInterrupt):
+                return False
+            pin = pin or "123456"
+        if not pin.isdigit():
+            info(f"{RED}the PIN is a number, e.g. 123456")
+            pin = None
+            continue
+        info(f"pairing with {mac}...")
+        ok, why = await asyncio.to_thread(bt_pair_blocking, mac, pin)
+        if ok:
+            info("paired")
+            return True
+        hint = " (wrong PIN?)" if "Authentication" in why else ""
+        info(f"{RED}pairing failed: {why}{hint}")
+        pin = None
+    return False
+
+
+async def scan_for_mac(address, timeout=10):
+    """Scan for a device by address or (part of) its name; return its MAC or None."""
+    from bleak import BleakScanner
+    want = (address or "").lower()
+    try:
+        d = await BleakScanner.find_device_by_filter(
+            lambda d, _: d.address.lower() == want or want in (d.name or "").lower(),
+            timeout=timeout)
+    except Exception:
+        return None
+    return d.address.upper() if d else None
+
+
+def other_meshchat_running():
+    """True if another meshchat process is running (it may be using the companion's link)."""
+    me = os.getpid()
+    try:
+        pids = [int(p) for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return False
+    for pid in pids:
+        if pid == me:
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                args = f.read().split(b"\0")
+        except OSError:
+            continue
+        # the packaged program, or python running a meshchat script (not an editor or pager)
+        names = [os.path.basename(a.decode(errors="replace")) for a in args[:2]]
+        if names and names[0] == "meshchat":
+            return True
+        if len(names) > 1 and names[0].startswith("python") and names[1] in ("meshchat", "meshchat.py"):
+            return True
+    return False
+
+
+async def bt_release(mac):
+    """If BlueZ still holds a link to the companion that no program is using (e.g. after
+    meshchat was killed), drop it so the next connection works. True if it dropped one.
+    Never drops it while another meshchat is running: that one may be using it."""
+    if not mac or other_meshchat_running():
+        return False
+    if "Connected: yes" not in await bluetoothctl("info", mac):
+        return False
+    await bluetoothctl("disconnect", mac)
+    await asyncio.sleep(1)
+    return True
+
+
+async def connect(address):
+    """Connect directly; if that fails, clear a leftover Bluetooth link or scan for the
+    device (by address or name), then retry."""
+    if await bt_release(await bt_mac_for(address)):   # leftover link from a killed run
+        info("cleared a leftover Bluetooth connection to the companion")
+    try:
+        return await MeshCore.create_ble(address, only_error=True, auto_reconnect=True)
+    except Exception:
+        pass
+    if other_meshchat_running():
+        info(f"{YELLOW}another meshchat is already running; it may be connected to this companion "
+             "(a companion accepts one connection). Quit it first.")
+        return None
+    if await bt_release(await bt_mac_for(address)):
+        info("cleared a leftover Bluetooth connection to the companion; retrying...")
+        try:
+            return await MeshCore.create_ble(address, only_error=True, auto_reconnect=True)
+        except Exception:
+            pass
+    from bleak import BleakScanner
+    want = address.lower()
+    try:
+        device = await BleakScanner.find_device_by_filter(
+            lambda d, _: d.address.lower() == want or want in (d.name or "").lower(), timeout=10)
+    except Exception as e:
+        info(f"{RED}Bluetooth scan failed: {e}")
+        return None
+    if device is None:
+        return None
+    try:
+        return await MeshCore.create_ble(device=device, only_error=True, auto_reconnect=True)
+    except Exception:
+        return None
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("address", nargs="?")
+    p.add_argument("--scan", action="store_true")
+    p.add_argument("--log", dest="log_file")
+    p.add_argument("--no-log", action="store_true")
+    p.add_argument("--voice-test", nargs="?", const="", metavar="WAV")
+    p.add_argument("--pin", help="PIN for pairing with the companion")
+    p.add_argument("-h", "--help", action="store_true")
+    p.add_argument("--version", action="store_true")
+    return p.parse_args(argv)
+
+
+async def main():
+    args = parse_args(sys.argv[1:])
+    if args.help:
+        print(__doc__)
+        return
+    if args.version:
+        print(f"meshchat {VERSION}")
+        return
+    if args.scan:
+        if not await ensure_bluetooth():
+            return
+        info("scanning for Bluetooth devices...")
+        devs = await scan_ble_devices()
+        if not devs:
+            info("no Bluetooth devices found")
+            return
+        for d in sorted(devs, key=lambda x: (x.name or "~").lower()):
+            print(f"   {d.address}   {d.name or '(unnamed)'}")
+        return
+
+    if args.voice_test is not None:
+        await voice_test(args.voice_test)
+        return
+
+    if not await ensure_bluetooth():
+        return
+    settings = load_settings()
+    address = args.address or settings.get("address") or DEFAULT_ADDRESS
+    if not address:
+        address = await find_companion()
+        if not address:
+            return
+    log_file = None if args.no_log else (args.log_file or settings.get("log_file") or DEFAULT_LOG_FILE)
+
+    mac = await bt_mac_for(address)
+    if mac is None:                            # never seen by this computer: look for it
+        mac = await scan_for_mac(address)
+    if mac and await bt_is_paired(mac) is False:
+        info(f"{address} isn't paired with this computer yet")
+        if not await pair_companion(mac, args.pin):
+            info(f"{RED}not paired; can't connect. Run meshchat again to retry.")
+            return
+    info(f"connecting to {address} over Bluetooth...")
+    mc = await connect(address)
+    if mc is None:
+        info(f"{RED}could not connect. Is your phone still connected to the companion? "
+             "(Try --scan to list nearby BLE devices.)")
+        return
+    chat = None
+    try:
+        mac = mac or await bt_mac_for(address)
+        if not args.address and not settings.get("address"):
+            settings["address"] = address          # remember the companion for next time
+            save_settings(settings)
+        chat = Chat(mc, log_file=log_file)
+        await chat.load()
+        await chat.sync_clock()
+        chat.spawn(chat.check_update())             # once a day: is a newer version published?
+        chat.spawn(chat.voice.load(quiet=True))     # get the voice model ready in the background
+        info(f"connected to {mc.self_info.get('name', '?')}: {len(mc.contacts)} contacts, "
+             f"{len(chat.channels)} channels. /help for commands, Tab to complete.")
+        if not chat.restore_target() and 0 in chat.channels:
+            chat.set_target(("ch", 0))
+
+        from prompt_toolkit.key_binding import KeyBindings
+        kb = KeyBindings()
+
+        @kb.add("c-space")
+        @kb.add("f2")
+        def _(event):
+            chat.voice_toggle()
+
+
+        session = PromptSession(
+            key_bindings=kb,
+            completer=ChatCompleter(chat),
+            complete_while_typing=False,
+            history=SafeFileHistory(HISTORY_FILE, chat),
+            rprompt=chat.rprompt_text,
+            bottom_toolbar=chat.toolbar_text,
+        )
+        chat.prompt_session = session
+        with patch_stdout(raw=True):
+            while True:
+                try:
+                    line = await session.prompt_async(chat.prompt_text)
+                except (EOFError, KeyboardInterrupt):
+                    break
+                try:
+                    if not await chat.handle(line):
+                        break
+                except Exception as e:
+                    info(f"{RED}error: {type(e).__name__}: {e}")
+    finally:
+        # Each step gets a few seconds; a stuck Bluetooth call must not block exiting.
+        steps = ([chat.shutdown()] if chat else []) + [mc.stop_auto_message_fetching(), mc.disconnect()]
+        for step in steps:
+            await bounded(step, 3)
+        await bounded(bt_release(mac), 8)     # make sure the link is really gone
+        print("disconnected.")
+        err = sys.exc_info()[1]
+        if err is not None and not isinstance(err, (KeyboardInterrupt, asyncio.CancelledError)):
+            import traceback
+            traceback.print_exc()
+            quit_now(1)
+        quit_now()
+
+
+async def bounded(coro, seconds):
+    """Run coro for at most `seconds`; give up on it (without waiting) after that."""
+    task = asyncio.ensure_future(coro)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=seconds)
+    except BaseException:
+        task.cancel()
+        raise
+    if not done:
+        task.cancel()
+    elif not task.cancelled():
+        task.exception()            # mark any error as seen; we're exiting anyway
+
+
+def quit_now(code=0):
+    """Exit immediately. Normal interpreter shutdown can wait forever on Bluetooth or
+    speech-recognition threads; everything meshchat saves is already on disk."""
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    finally:
+        os._exit(code)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
+    quit_now()

@@ -1,0 +1,10 @@
+# Only these files are published. Everything else in this folder (chat log, passwords,
+# keys, settings, notes, maps, walk tests) stays private.
+/*
+!/.gitignore
+!/README.md
+!/meshchat.py
+!/package/
+/package/*
+!/package/*.sh
+!/package/README.txt
