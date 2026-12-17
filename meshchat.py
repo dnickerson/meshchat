@@ -131,7 +131,7 @@ MAX_BYTES = 150                         # MeshCore text messages are limited to 
 def fit(text, limit=MAX_BYTES):
     """Cut text to what one radio message holds (bytes, without splitting a character)."""
     return text.encode()[:limit].decode(errors="ignore")
-VERSION = "1.0.0"                       # set by package/release.sh
+VERSION = "1.0.1"                       # set by package/release.sh
 UPDATE_REPO = "dnickerson/meshchat"     # GitHub repository whose releases /update installs
 FROZEN = getattr(sys, "frozen", False)   # True when running as a packaged single-file program
 if FROZEN:
@@ -3630,6 +3630,8 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             elif cmd in ("/voice", "/."):
                 self.cmd_voice(arg)
             elif cmd in ("/help", "/h", "/?"):
+                print(f"{BOLD}meshchat {VERSION}{RESET}  {DIM}(/update for the newest; "
+                      f"github.com/{UPDATE_REPO}){RESET}")
                 print(__doc__.split("Usage:")[1])
             else:
                 info("unknown command or missing argument; /help for help")
@@ -4077,7 +4079,7 @@ async def main():
         await chat.sync_clock()
         chat.spawn(chat.check_update())             # once a day: is a newer version published?
         chat.spawn(chat.voice.load(quiet=True))     # get the voice model ready in the background
-        info(f"connected to {mc.self_info.get('name', '?')}: {len(mc.contacts)} contacts, "
+        info(f"meshchat {VERSION}, connected to {mc.self_info.get('name', '?')}: {len(mc.contacts)} contacts, "
              f"{len(chat.channels)} channels. /help for commands, Tab to complete.")
         if not chat.restore_target() and 0 in chat.channels:
             chat.set_target(("ch", 0))
