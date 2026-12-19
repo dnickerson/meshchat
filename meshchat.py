@@ -27,6 +27,8 @@ Chatting
 
 Contacts
   /contacts          list contacts                 /channels   list channels
+  /channels add #name | remove <name>
+                     join or leave a hashtag channel (e.g. /channels add #test)
   /manage <name> [action]
                      everything about a contact: type, position and distance, last
                      advert, hops away, routes, public key. Actions: ping, telemetry,
@@ -39,7 +41,10 @@ Contacts
 Mesh and routes
   /ping <name>       round trip time, and the route there and back
   /discover          which REPEATERS are in direct range right now, and how well each
-                     hears you (only repeaters answer; use /ping for rooms and people)
+                     hears you (only repeaters answer; use /ping for rooms and people).
+                     Every run is saved. /discover note <label> tags the run (e.g.
+                     /discover note 5.6 dBi antenna); /discover history averages the
+                     saved runs per label (or per day) to compare antennas or spots
   /trace [target]    trace a route (contact or hop1,hop2,...) with the signal per hop
   /path [name] [...] show or set a contact's route (hops | direct | flood | best)
   /bestpath [name]   try candidate routes, compare them, and offer to keep the best
@@ -142,7 +147,7 @@ MAX_BYTES = 150                         # MeshCore text messages are limited to 
 def fit(text, limit=MAX_BYTES):
     """Cut text to what one radio message holds (bytes, without splitting a character)."""
     return text.encode()[:limit].decode(errors="ignore")
-VERSION = "1.1.0"                       # set by package/release.sh
+VERSION = "1.2.0"                       # set by package/release.sh
 UPDATE_REPO = "dnickerson/meshchat"     # GitHub repository whose releases /update installs
 FROZEN = getattr(sys, "frozen", False)   # True when running as a packaged single-file program
 if FROZEN:
@@ -1029,6 +1034,16 @@ class Chat:
 
     async def cmd_discover(self, arg):
         """Ask every radio in direct range to answer; list who did and how well."""
+        note = ""
+        if arg.lower().split()[:1] == ["history"]:
+            self.discover_history(" ".join(arg.split()[1:]))
+            return
+        if arg.lower().split()[:1] == ["note"]:
+            note = " ".join(arg.split()[1:]).replace(";", ",").replace("|", "/").strip()
+            if not note:
+                info("usage: /discover note <label>   e.g. /discover note 5.6 dBi antenna")
+                return
+            arg = ""
         if arg and arg.lower() not in ("all", "repeaters", "repeater"):
             info("usage: /discover   (only repeaters answer discovery; to check a room server or "
                  "a person, use /ping <name>)")
@@ -1057,10 +1072,19 @@ class Chat:
                     break
         finally:
             sub.unsubscribe()
+        me = self.companion_name()
         if not found:
+            self.log("STAT", "discover", me, (f"note {note} | " if note else "") + "none answered")
             info("no repeater in direct range answered (repeaters limit how often they answer; "
                  "try again in a minute)")
             return
+        entries = []
+        for pk, n in found.items():
+            nc = self.mc.get_contact_by_key_prefix(pk)
+            nm = (nc["adv_name"] if nc else f"[{pk[:8]}]").replace(";", ",")
+            entries.append(f"{nm} out {n.get('SNR_in', 0):.2f} in {n.get('SNR', 0):.2f} "
+                           f"rssi {n.get('RSSI', 0)}")
+        self.log("STAT", "discover", me, (f"note {note} | " if note else "") + "; ".join(sorted(entries)))
         types = {1: "companion", 2: "repeater", 3: "room", 4: "sensor"}
         print(f"   {len(found)} repeater{'s' if len(found) != 1 else ''} in direct range  "
               f"{DIM}(you→them = how well they hear you; them→you = how well you hear them; "
@@ -1073,6 +1097,64 @@ class Chat:
             print(f"   {name} {DIM}{types.get(n.get('node_type'), '?'):<10}{RESET}"
                   f"you→them SNR {n.get('SNR_in', 0):>5.1f}   them→you SNR {n.get('SNR', 0):>5.1f}"
                   f" RSSI {n.get('RSSI', 0)}{('  ' + DIM + dist + RESET) if dist else ''}")
+
+    DISCOVER_LINE = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\s+STAT\s+discover\s+(.+?): (.*)$")
+    DISCOVER_ENTRY = re.compile(r"^(.+?) out (-?[\d.]+) in (-?[\d.]+) rssi (-?\d+)$")
+
+    def discover_runs(self):
+        """[(time, note, {name: (out_snr, in_snr, rssi)})] from the discover runs in the log."""
+        runs = []
+        try:
+            with open(self.log_file or DEFAULT_LOG_FILE, encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    m = self.DISCOVER_LINE.match(line.rstrip("\n"))
+                    if not m:
+                        continue
+                    when, _who, rest = m.groups()
+                    note = ""
+                    if rest.startswith("note ") and " | " in rest:
+                        note, rest = rest[5:].split(" | ", 1)
+                    heard = {}
+                    for part in rest.split("; "):
+                        e = self.DISCOVER_ENTRY.match(part.strip())
+                        if e:
+                            heard[e.group(1)] = (float(e.group(2)), float(e.group(3)), int(e.group(4)))
+                    t = time.mktime(time.strptime(when, "%Y-%m-%d %H:%M:%S"))
+                    runs.append((t, note.strip(), heard))
+        except OSError:
+            pass
+        return runs
+
+    def discover_history(self, query=""):
+        """Average the saved /discover runs per note (untagged runs: per day)."""
+        runs = self.discover_runs()
+        if query:
+            runs = [r for r in runs if query.lower() in r[1].lower()]
+        if not runs:
+            info("no saved /discover runs" + (f" with a note matching '{query}'" if query else "")
+                 + " yet (each /discover is saved from now on)")
+            return
+        groups = {}
+        for t, note, heard in runs:
+            label = note or time.strftime("%b %d", time.localtime(t)) + " (no note)"
+            groups.setdefault(label, []).append((t, heard))
+        avg = lambda xs: sum(xs) / len(xs)
+        for label, rs in sorted(groups.items(), key=lambda kv: kv[1][0][0]):
+            span = time.strftime("%b %d %H:%M", time.localtime(rs[0][0]))
+            if len(rs) > 1:
+                span += " - " + time.strftime("%b %d %H:%M", time.localtime(rs[-1][0]))
+            print(f"   {BOLD}{label}{RESET}  {DIM}{len(rs)} run{'s' if len(rs) != 1 else ''}, {span}{RESET}")
+            names = sorted({n for _, h in rs for n in h}, key=str.lower)
+            if not names:
+                print(f"      {DIM}nobody answered{RESET}")
+            for n in names:
+                vals = [h[n] for _, h in rs if n in h]
+                rssi = [v[2] for v in vals]
+                spread = f" ({min(rssi)} to {max(rssi)})" if len(vals) > 1 else ""
+                print(f"      {n:<24} answered {len(vals)}/{len(rs)}  you→them SNR {avg([v[0] for v in vals]):>5.1f}"
+                      f"  them→you SNR {avg([v[1] for v in vals]):>5.1f}  RSSI {avg(rssi):>6.1f}{spread}")
+        print(f"   {DIM}SNR stops rising near +12 dB on strong links; compare RSSI and who answers. "
+              f"A difference under ~3 dB is within normal variation.{RESET}")
 
     async def cmd_location(self, arg):
         """Set this companion's position (used for distances; shared only if sharing is on)."""
@@ -1664,6 +1746,10 @@ class Chat:
                 self.channels[idx] = name
         self.mc.subscribe(EventType.CONTACT_MSG_RECV, self.on_dm)
         self.mc.subscribe(EventType.CHANNEL_MSG_RECV, self.on_channel)
+        if hasattr(self.mc, "set_decrypt_channel_logs"):
+            # match each channel message to the raw packet the radio heard, which carries
+            # its path: the last hop in it is the repeater that delivered it to us
+            self.mc.set_decrypt_channel_logs(True)
         self.mc.subscribe(EventType.ADVERTISEMENT, self.on_advert)
         self.mc.subscribe(EventType.NEW_CONTACT, self.on_new_contact)
         self.mc.subscribe(EventType.CONNECTED, self.on_connected)
@@ -1776,6 +1862,30 @@ class Chat:
             return ""
         return " direct" if n == 0 else f" {n} hop{'s' if n != 1 else ''}"
 
+    def delivered_by(self, m):
+        """(' via <repeater>' for the screen, details for the log) for a channel message,
+        from the raw packet's path: its last hop is the repeater we heard it from.
+        ('', '') when the packet wasn't matched (e.g. fetched later from the companion)."""
+        path = m.get("path")
+        if path is None:
+            return "", ""
+        sig = ""
+        if m.get("SNR") is not None:
+            sig = f", SNR {m['SNR']:+.1f}" + (f" RSSI {m['RSSI']}" if m.get("RSSI") is not None else "")
+        mode = m.get("path_hash_mode")
+        hops = self.decode_hops(path, mode if mode is not None and mode >= 0 else 0)
+        if not hops:
+            return f" (heard from the sender directly{sig})", f"direct{sig}"
+        last = hops[-1]
+        name = self.format_hop(last, include_hex=False)
+        known = name != last
+        if not known:
+            shown = f"{last} (a repeater not in your contacts)"
+        else:                                    # ambiguous names already carry the code
+            shown = name if name.startswith(last + " ") else f"{name} ({last})"
+        return (f" via {shown}{sig}",
+                f"via {name if known else last}{sig}, path {','.join(self.hop_name(h) for h in hops)}")
+
     def _mark_unread(self, target):
         if self.target != target or self.admin_key is not None:
             self.unread[target] = self.unread.get(target, 0) + 1
@@ -1832,9 +1942,12 @@ class Chat:
         me = (self.mc.self_info or {}).get("name", "")
         mention = bool(me and me.lower() in body.lower())
         tag = f" {YELLOW}{BOLD}[mention]{RESET}" if mention else ""
+        via, heard = self.delivered_by(m)
         print(f"{DIM}{stamp(m.get('sender_timestamp'))}{RESET} {MAGENTA}[{ch}]{RESET}{tag} "
-              f"{CYAN}{BOLD}{sender}{RESET}{DIM}{self.hops(m)}{RESET}: {body}")
+              f"{CYAN}{BOLD}{sender}{RESET}{DIM}{self.hops(m)}{via}{RESET}: {body}")
         self.log("IN", f"#{ch.lstrip('#')}", f"{sender}{self.hops(m)}", body)
+        if heard:
+            self.log("STAT", "heard", sender, f"#{ch.lstrip('#')} {heard}")
         self._mark_unread(("ch", idx))
         self.notify(f"{sender} in {ch}", body, "mention" if mention else "channel")
 
@@ -3692,6 +3805,48 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             info(f"no contact matching '{query}'")
         return None
 
+    async def cmd_channels(self, arg):
+        """/channels add #name | remove <name>: join or leave a hashtag channel."""
+        words = arg.split()
+        if len(words) != 2 or words[0].lower() not in ("add", "join", "remove", "leave"):
+            info("usage: /channels add #name   or   /channels remove <name>")
+            return
+        if words[0].lower() in ("add", "join"):
+            name = "#" + words[1].lstrip("#")
+            if any(n.lower() == name.lower() for n in self.channels.values()):
+                info(f"{name} is already on this companion (/ch {name})")
+                return
+            idx = next((i for i in range(MAX_CHANNELS) if i not in self.channels), None)
+            if idx is None:
+                info(f"{YELLOW}no free channel slot; /channels remove one first")
+                return
+            ev = await self.mc.commands.set_channel(idx, name)   # key = sha256(name), like the apps
+            if ev.type == EventType.ERROR:
+                info(f"{RED}the companion refused: {ev.payload}")
+                return
+            self.channels[idx] = name
+            info(f"added {name} as channel {idx}. /ch {name} to chat there")
+            return
+        idx = self.find_channel(words[1])
+        if idx is None:
+            return
+        if idx == 0:
+            info(f"{YELLOW}channel 0 is the public channel; not removing it")
+            return
+        name = self.channels[idx]
+        answer = await self.ask(f"remove channel {idx}: {name} from this companion? [y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            info("kept")
+            return
+        ev = await self.mc.commands.set_channel(idx, "", bytes(16))
+        if ev.type == EventType.ERROR:
+            info(f"{RED}the companion refused: {ev.payload}")
+            return
+        self.channels.pop(idx, None)
+        if self.target == ("ch", idx):
+            self.set_target(("ch", 0))
+        info(f"removed {name}")
+
     def find_channel(self, query):
         if query.isdigit() and int(query) in self.channels:
             return int(query)
@@ -3915,6 +4070,8 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             elif cmd == "/contacts":
                 for c in sorted(self.mc.contacts.values(), key=lambda c: c["adv_name"].lower()):
                     print(f"   {c['adv_name']:<30} {DIM}{CONTACT_TYPES.get(c['type'], '?')}{RESET}")
+            elif cmd == "/channels" and arg.strip():
+                await self.cmd_channels(arg)
             elif cmd == "/channels":
                 for idx, name in self.channels.items():
                     print(f"   {idx}: {name}")
