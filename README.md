@@ -7,6 +7,10 @@ Linux computer.
 - Private messages, channels and room servers, with delivery confirmation and retries
 - Repeater admin: log in, run repeater commands, battery and health checks of the whole mesh
 - `/health`, `/report`, `/trend` (battery trends), `/neighbors`, `/discover`, `/trace`, `/map`
+- Solar-aware battery trends: automatic repeater checks after dark and before dawn, the
+  companion's own battery logged every 15 minutes, "at rest" levels that ignore the
+  daytime charging push
+- `/help <words>` searches the help
 - A walk-test bot that answers with how well it heard you (SNR, RSSI, hops, route)
 - Desktop notifications, optional offline voice input (`/.`)
 - `/update` installs new versions from this repository's releases

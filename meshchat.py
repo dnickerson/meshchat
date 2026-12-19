@@ -51,10 +51,17 @@ Mesh and routes
 Repeaters and rooms
   /health [name]     battery, uptime, noise, signal and queue of every repeater
                      and room heard this week (or just the one named)
+  /health auto [on|off]
+                     check them all by itself an hour after sunset and 45 minutes
+                     before sunrise, while meshchat runs: battery readings with no
+                     sun on the panels, for /trend (on by default; saved)
   /report [room]     check them all, then post a short mesh health report to TTRoom
                      (or the room named); shows it first and asks before posting
-  /trend [name]      battery trend from saved checks: drain per hour at night,
-                     charge per hour by day, net per day, days left (no name: all)
+  /trend [name]      battery trend from saved checks: drain per hour in the dark,
+                     charge per hour in sunlight, net per day, level at rest (the
+                     last reading after dark; sun pushes it up), days left (no name: all,
+                     this companion included; /trend companion for just this one:
+                     charging or draining now, plus the same day/night figures)
   /trend [name] post [room]   ...and post it to TTRoom (asks first)
   /map [all]         repeaters and rooms on a map in your browser, with who-hears-whom
                      links (from /neighbors) and walk-test points (all: companions too)
@@ -70,6 +77,9 @@ Repeaters and rooms
 This companion
   /companion         its settings: radio, power, battery, clock, channels ...
   /companion key     show its private key (asks first; keep it secret)
+  /companion gps [on|off]
+                     its GPS receiver (off saves battery; a node that stays put
+                     needs only /location)
   /companion agc [seconds]
                      how often the radio resets its automatic gain control, so a
                      loud nearby signal can't leave it "deaf" (0 = never)
@@ -95,7 +105,8 @@ Walk-test bot (leave meshchat running at home, walk with another companion)
 
   /update            install the newest meshchat from GitHub (checked once a day at
                      start; /update check off stops that)     /version  this version
-  /help              this help                     /quit       exit (or Ctrl+D)
+  /help [words]      this help, or only the parts that mention all the words
+                     (e.g. /help battery, /help trend post)    /quit  exit (or Ctrl+D)
 
 Files: a chat log of every message (change with --log, or --no-log); settings, saved
 passwords (readable only by you) and input history in ~/.config/meshchat/.
@@ -271,6 +282,38 @@ def battery_pct(mv):
         if mv >= v_lo:
             return round(p_lo + (p_hi - p_lo) * (mv - v_lo) / (v_hi - v_lo))
     return 0
+
+
+def sun_times(lat, lon, t):
+    """(sunrise, sunset) as epoch seconds on t's local date at lat/lon (NOAA sunrise
+    equation, within a few minutes), or None during polar day/night."""
+    import calendar
+    lt = time.localtime(t)
+    jd = calendar.timegm((lt.tm_year, lt.tm_mon, lt.tm_mday, 12, 0, 0)) / 86400 + 2440587.5
+    j = round(jd - 2451545.0) - lon / 360
+    m = (357.5291 + 0.98560028 * j) % 360
+    mr = math.radians(m)
+    c = 1.9148 * math.sin(mr) + 0.02 * math.sin(2 * mr) + 0.0003 * math.sin(3 * mr)
+    lam = math.radians((m + c + 180 + 102.9372) % 360)
+    transit = 2451545.0 + j + 0.0053 * math.sin(mr) - 0.0069 * math.sin(2 * lam)
+    dec = math.asin(math.sin(lam) * math.sin(math.radians(23.4397)))
+    phi = math.radians(lat)
+    cos_w = (math.sin(math.radians(-0.833)) - math.sin(phi) * math.sin(dec)) / (math.cos(phi) * math.cos(dec))
+    if not -1 <= cos_w <= 1:
+        return None
+    w = math.degrees(math.acos(cos_w)) / 360
+    return ((transit - w - 2440587.5) * 86400, (transit + w - 2440587.5) * 86400)
+
+
+def is_dark(t, lat=None, lon=None):
+    """True when a solar panel gives no useful charge, so the battery reads at rest:
+    from sunset until half an hour after sunrise (or 17:30-08:00 without a location)."""
+    st = sun_times(lat, lon, t) if lat or lon else None
+    if st is None:
+        h = time.localtime(t).tm_hour + time.localtime(t).tm_min / 60
+        return h >= 17.5 or h < 8
+    rise, sett = st
+    return t < rise + 30 * 60 or t > sett
 
 
 def bat_text(mv):
@@ -628,6 +671,7 @@ class Chat:
         self.prompt_session = None
         self._dm_locks = {}     # public_key -> asyncio.Lock
         self._bg_tasks = set()
+        self._auto_done = set()   # automatic battery checks already run ("YYYY-MM-DD label")
         self._admin_waiters = {}  # public_key -> list[asyncio.Future]
 
     # ---------- state & helpers ----------
@@ -1340,6 +1384,92 @@ class Chat:
         else:
             info(f"{YELLOW}agc: {reply or 'no reply'}")
 
+    async def cmd_gps(self, words):
+        """Show or switch the companion's GPS receiver (custom var "gps")."""
+        if words and words[0].lower() not in ("on", "off"):
+            info("usage: /companion gps [on|off]")
+            return
+        c = self.mc.commands
+        if not hasattr(c, "get_custom_vars"):
+            info(f"{YELLOW}this meshcore library can't reach the companion's custom settings")
+            return
+        try:
+            ev = await c.get_custom_vars()
+        except Exception as e:
+            info(f"{RED}gps: {e}")
+            return
+        cv = ev.payload if ev.type != EventType.ERROR else {}
+        if "gps" not in (cv or {}):
+            info(f"{YELLOW}this companion has no GPS setting (no GPS receiver, or firmware without it)")
+            return
+        state = "on" if str(cv["gps"]) not in ("0", "", "off") else "off"
+        if not words:
+            info(f"GPS is {state}. /companion gps on|off")
+            return
+        want = words[0].lower()
+        if want == state:
+            info(f"GPS is already {state}")
+            return
+        try:
+            ev = await c.set_custom_var("gps", "1" if want == "on" else "0")
+        except Exception as e:
+            info(f"{RED}gps: {e}")
+            return
+        if ev.type == EventType.ERROR:
+            info(f"{RED}the companion refused: {ev.payload}")
+            return
+        si = self.mc.self_info or {}
+        if want == "on":
+            info("GPS on. It uses noticeably more battery; a first fix can take a few minutes "
+                 "with a view of the sky." + ("" if si.get("adv_loc_policy") else
+                                              " Your position isn't shared (/location share on)."))
+        else:
+            info("GPS off. The position you set with /location is used "
+                 + ("and shared." if si.get("adv_loc_policy") else "(not shared)."))
+
+    @staticmethod
+    def help_blocks():
+        """The help text as (section, lines) blocks: one per command entry (its first line
+        plus the more-indented lines under it) or paragraph."""
+        text = __doc__.split("Usage:")[1]
+        lines = text.splitlines()
+        blocks, section, cur = [], "", None
+        for i, line in enumerate(lines):
+            if not line.strip():
+                cur, section = None, ""
+                continue
+            nxt = lines[i + 1] if i + 1 < len(lines) else ""
+            if not line.startswith(" ") and nxt.startswith("  /"):
+                section, cur = line.strip(), None        # a section heading
+            elif line.startswith("   ") and cur is not None:
+                cur[1].append(line)
+            elif line.startswith("  ") or cur is None:
+                cur = (section if line.startswith("  ") else "", [line])
+                blocks.append(cur)
+            else:
+                cur[1].append(line)
+        return blocks
+
+    def cmd_help_search(self, query):
+        """/help <words>: the help entries that mention every word (any order, any case)."""
+        words = [w.lower().lstrip("/") or w for w in query.split()]
+        hits = [(sec, ls) for sec, ls in self.help_blocks()
+                if all(w in (sec + " " + " ".join(ls)).lower() for w in words)]
+        if not hits:
+            info(f"nothing in /help mentions {' and '.join(repr(w) for w in words)}")
+            return
+        pat = re.compile("|".join(re.escape(w) for w in sorted(set(words), key=len, reverse=True)),
+                         re.IGNORECASE)
+        shown = None
+        for sec, ls in hits:
+            if sec != shown:
+                print(f"{BOLD}{sec}{RESET}" if sec else "")
+                shown = sec
+            for line in ls:
+                print(pat.sub(lambda m: f"{YELLOW}{m.group(0)}{RESET}", line))
+        n = len(hits)
+        print(f"{DIM}{n} match{'es' if n != 1 else ''}; /help for everything{RESET}")
+
     async def cmd_companion(self):
         """Show the connected companion's settings."""
         c = self.mc.commands
@@ -1372,7 +1502,7 @@ class Chat:
         if pol is not None:
             rows.append(("share location", "yes" if pol else "no"))
         if bat:
-            mv = bat.get("level", 0)
+            mv = await self.companion_battery() or bat.get("level", 0)   # median of a few samples
             pct = battery_pct(mv) if mv else None
             rows.append(("battery", f"{mv / 1000:.2f} V" + (f" (~{pct}%)" if pct is not None else "")))
             if bat.get("total_kb"):
@@ -2593,14 +2723,14 @@ class Chat:
             else:
                 print(f"   {c['adv_name']:<28} {RED}{err}{RESET}")
 
-    def health_targets(self):
+    def health_targets(self, quiet=False):
         """Every repeater and room heard in the last week (a status check needs no password)."""
         now = time.time()
         nodes = [c for c in self.mc.contacts.values() if c.get("type") in (2, 3)]
         targets = [c for c in nodes if now - self.last_heard(c) < 7 * 86400 or self.has_saved_password(c)]
         targets.sort(key=lambda c: c["adv_name"].lower())
         old = len(nodes) - len(targets)
-        if old:
+        if old and not quiet:
             info(f"{DIM}skipping {old} repeater{'s' if old != 1 else ''}/room{'s' if old != 1 else ''} "
                  f"not heard for a week (check one with /health <name>){RESET}")
         return targets
@@ -2687,6 +2817,126 @@ class Chat:
         await self.post_to_room(room, posts, "report (battery % per node)")
 
     # ---------- battery trend from the log ----------
+    COMPANION_BAT_EVERY = 15 * 60                        # seconds between logged companion readings
+
+    def companion_name(self):
+        return (self.mc.self_info or {}).get("name") or "this companion"
+
+    async def companion_battery(self, samples=5):
+        """This companion's battery in mV (logged so /trend can use it), or None. The
+        firmware takes one ADC sample per request, which jumps ~30 mV with load and noise,
+        so this takes the median of a few."""
+        vals = []
+        for i in range(samples):
+            try:
+                ev = await self.mc.commands.get_bat()
+            except Exception:
+                break
+            mv = (ev.payload or {}).get("level") if ev.type != EventType.ERROR else None
+            if mv:
+                vals.append(mv)
+            if i < samples - 1:
+                await asyncio.sleep(0.3)
+        if not vals:
+            return None
+        mv = sorted(vals)[len(vals) // 2]
+        self.log("STAT", "bat", self.companion_name(), f"{mv} mV")
+        return mv
+
+    async def companion_battery_logger(self):
+        """Log the companion's battery every 15 minutes while connected (a local query,
+        no mesh traffic), so /trend has readings for it."""
+        while True:
+            if self.connected:
+                await self.companion_battery()
+            await asyncio.sleep(self.COMPANION_BAT_EVERY)
+
+    def node_location(self, name):
+        """(lat, lon) of a node for sunrise/sunset: its own advertised position, else this
+        companion's (the mesh is local), else (None, None)."""
+        me = self.mc.self_info or {}
+        spots = [c for c in self.mc.contacts.values() if c.get("adv_name") == name]
+        if name == me.get("name"):
+            spots = [me]
+        for c in spots + [me]:
+            lat, lon = c.get("adv_lat") or 0, c.get("adv_lon") or 0
+            if lat or lon:
+                return lat, lon
+        return None, None
+
+    @staticmethod
+    def companion_trend(readings):
+        """Charge and drain rates (%/h) of a companion from (time, mV) readings, and
+        whether it is charging or draining now."""
+        if len(readings) < 2:
+            return None
+        pts = []                                         # thin to one reading per 10 minutes
+        start = None                                     # first reading of the current bucket
+        for t, mv in readings:
+            if pts and t - start < 10 * 60:
+                pts[-1] = (t, mv)
+            else:
+                pts.append((t, mv))
+                start = t
+        sums = {"charge": [0.0, 0.0], "drain": [0.0, 0.0]}
+        for (t0, v0), (t1, v1) in zip(pts, pts[1:]):
+            hrs = (t1 - t0) / 3600
+            if hrs > 3:                                  # gap (meshchat wasn't running): unknown
+                continue
+            d = battery_pct(v1) - battery_pct(v0)
+            if d > 0:
+                sums["charge"][0] += d
+                sums["charge"][1] += hrs
+            elif d < 0 or battery_pct(v1) < 100:         # flat at 100% is a full charger, not drain
+                sums["drain"][0] += d
+                sums["drain"][1] += hrs
+        rate = {k: (d / h if h >= 0.5 else None) for k, (d, h) in sums.items()}
+        t_now, v_now = pts[-1]
+        now = None                                       # slope over the last ~hour of readings
+        recent = [(t, battery_pct(v)) for t, v in readings if t_now - t <= 75 * 60]
+        if len(recent) >= 3 and t_now - recent[0][0] >= 20 * 60:
+            mt = sum(t for t, _ in recent) / len(recent)     # least squares, so one noisy
+            mp = sum(p for _, p in recent) / len(recent)     # reading can't fake a trend
+            den = sum((t - mt) ** 2 for t, _ in recent)
+            if den:
+                now = sum((t - mt) * (p - mp) for t, p in recent) / den * 3600
+        return {"companion": True, "now_mv": v_now, "now_pct": battery_pct(v_now), "now_t": t_now,
+                "since": pts[0][0], "n": len(readings), "charge": rate["charge"],
+                "drain": rate["drain"], "now_rate": now,
+                "low": min(v for _, v in pts), "high": max(v for _, v in pts)}
+
+    @staticmethod
+    def companion_trend_text(name, tr, short=False):
+        pct, r = tr["now_pct"], tr["now_rate"]
+        if r is None:
+            state = ""
+        elif pct >= 100 and r >= -0.5:
+            state = "full"
+        elif r > 0.5:
+            state = f"charging {r:+.0f}%/h (~{(100 - pct) / r:.1f} h to full at this rate)"
+        elif r < -0.5:
+            state = f"draining {r:+.1f}%/h (~{pct / -r:.0f} h left)"
+        else:
+            state = "holding steady"
+        if short:
+            return f"{name} {pct}%" + (f" {state.split(' (')[0]}" if state else "")
+        old = time.time() - tr["now_t"] > 3600
+        when = f", as of {time.strftime('%b %d %H:%M', time.localtime(tr['now_t']))}" if old else ""
+        parts = [f"{name} battery {pct}% ({tr['now_mv'] / 1000:.2f} V{when})"]
+        if state:
+            parts.append(state + (" (while it was last checked)" if old else ""))
+        solar = tr.get("solar")                          # day/night/net, as for solar repeaters
+        if solar and (solar["day"] is not None or solar["night"] is not None or solar["net"] is not None):
+            parts += [p for p in Chat.trend_parts(name, solar)[1:] if not p.startswith("need ")]
+        else:
+            if tr["charge"] is not None:
+                parts.append(f"charges {tr['charge']:+.0f}%/h")
+            if tr["drain"] is not None:
+                parts.append(f"drains {tr['drain']:+.1f}%/h")
+        if len(parts) == 1:
+            parts.append("need 3+ readings over 20+ minutes (logged every 15 min while meshchat runs)")
+        return ", ".join(parts)
+
     LOG_VOLT = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\s+STAT\s+(health|bat|telemetry)\s+(.+?): (.*)$")
 
     def battery_readings(self):
@@ -2719,52 +2969,76 @@ class Chat:
         return out
 
     @staticmethod
-    def battery_trend(readings):
-        """Night drain, day charge (%/h) and net change (%/day) from (time, mV) readings."""
+    def battery_trend(readings, lat=None, lon=None):
+        """Night drain, day charge (%/h) and net change (%/day) from (time, mV) readings of
+        a solar node. While the sun charges it the battery reads high, so night drain uses
+        only readings in the dark, day charge only readings in sunlight, and the level
+        "at rest" is the last reading taken in the dark."""
         if len(readings) < 2:
             return None
         pts = []                                         # thin to one reading per 45 minutes
+        start = None                                     # first reading of the current bucket
         for t, mv in readings:
-            if pts and t - pts[-1][0] < 45 * 60:
+            if pts and t - start < 45 * 60:
                 pts[-1] = (t, mv)
             else:
                 pts.append((t, mv))
-        hod = lambda t: time.localtime(t).tm_hour + time.localtime(t).tm_min / 60
-        night = lambda h: h >= 16.5 or h < 8.5           # no useful sun
-        day = lambda h: 8 <= h < 17
+                start = t
+        dark = lambda t: is_dark(t, lat, lon)
         sums = {"day": [0.0, 0.0], "night": [0.0, 0.0]}
         for (t0, v0), (t1, v1) in zip(pts, pts[1:]):
             hrs = (t1 - t0) / 3600
-            h0, h1 = hod(t0), hod(t1)
-            if night(h0) and night(h1) and hrs <= 16 and not (h0 < 8.5 and h1 >= 16.5):
-                k = "night"
-            elif day(h0) and day(h1) and hrs <= 9 and h1 >= h0:
-                k = "day"
-            else:
-                continue
+            d0 = dark(t0)
+            if hrs > 16 or any(dark(t0 + k * 1800) != d0 for k in range(1, int(hrs * 2) + 1)) \
+                    or dark(t1) != d0:
+                continue                                 # spans dusk or dawn: charge push comes or goes
+            k = "night" if d0 else "day"
             sums[k][0] += battery_pct(v1) - battery_pct(v0)
             sums[k][1] += hrs
         rate = {k: (d / h if h >= 1 else None) for k, (d, h) in sums.items()}
         t_now, v_now = pts[-1]
-        net = None                                       # same time of day, a whole number of days apart
-        for t, v in pts:
-            days = (t_now - t) / 86400
-            if days >= 0.9 and (abs(days - round(days)) * 24 <= 3 or days >= 2.5):
-                net = (battery_pct(v_now) - battery_pct(v)) / days
-                break                                    # earliest such reading: the longest span
+        rests = [(t, v) for t, v in pts if dark(t)]
+        rest = rests[-1] if rests and t_now - rests[-1][0] <= 2 * 86400 else None
+
+        def net_from(series):                            # a whole number of days apart (or 2.5+)
+            t_end, v_end = series[-1]
+            for t, v in series:
+                days = (t_end - t) / 86400
+                if days >= 0.9 and (abs(days - round(days)) * 24 <= 3 or days >= 2.5):
+                    return (battery_pct(v_end) - battery_pct(v)) / days   # earliest: longest span
+            return None
+        net = (net_from(rests) if rests else None)       # dark to dark: no charge push either end
+        if net is None:
+            net = net_from(pts)
         return {"now_mv": v_now, "now_pct": battery_pct(v_now), "now_t": t_now, "since": pts[0][0],
-                "n": len(readings),
+                "n": len(readings), "sunlit": not dark(t_now),
+                "rest_mv": rest[1] if rest else None, "rest_pct": battery_pct(rest[1]) if rest else None,
+                "rest_t": rest[0] if rest else None,
                 "day": rate["day"], "night": rate["night"], "net": net,
                 "low": min(v for _, v in pts), "high": max(v for _, v in pts)}
 
     @staticmethod
     def trend_text(name, tr, short=False):
+        if tr.get("companion"):
+            return Chat.companion_trend_text(name, tr, short)
+        sun_rest = tr.get("sunlit") and tr.get("rest_pct") is not None
         if short:
             net = f" {tr['net']:+.0f}%/day" if tr["net"] is not None else ""
-            return f"{name} {tr['now_pct']}%{net}"
+            rest = f" ({tr['rest_pct']}% at rest)" if sun_rest else ""
+            return f"{name} {tr['now_pct']}%{rest}{net}"
+        return ", ".join(Chat.trend_parts(name, tr))
+
+    @staticmethod
+    def trend_parts(name, tr):
         old = time.time() - tr["now_t"] > 6 * 3600
-        when = f", as of {time.strftime('%b %d %H:%M', time.localtime(tr['now_t']))}" if old else ""
-        parts = [f"{name} battery {tr['now_pct']}% ({tr['now_mv'] / 1000:.2f} V{when})"]
+        when = f" as of {time.strftime('%b %d %H:%M', time.localtime(tr['now_t']))}" if old else ""
+        sun = " in sun" if tr.get("sunlit") else ""
+        parts = [f"{name} battery {tr['now_pct']}% ({tr['now_mv'] / 1000:.2f} V{sun}{when})"]
+        level = tr["now_pct"]
+        if tr.get("sunlit") and tr.get("rest_pct") is not None:
+            level = tr["rest_pct"]
+            parts.append(f"{tr['rest_pct']}% at rest ({tr['rest_mv'] / 1000:.2f} V "
+                         f"{time.strftime('%b %d %H:%M', time.localtime(tr['rest_t']))})")
         if tr["night"] is not None:
             parts.append(f"nights {tr['night']:+.1f}%/h")
         if tr["day"] is not None:
@@ -2772,8 +3046,8 @@ class Chat:
         if tr["net"] is not None:
             net = f"net {tr['net']:+.0f}%/day"
             if tr["net"] < -0.5:
-                net += f" (~{tr['now_pct'] / -tr['net']:.0f} days left)"
-            elif tr["now_pct"] >= 97:
+                net += f" (~{level / -tr['net']:.0f} days left)"
+            elif level >= 97:
                 net = "full, keeping up"
             elif tr["net"] > 0.5:
                 net += " (gaining)"
@@ -2782,7 +3056,7 @@ class Chat:
             parts.append(net)
         else:
             parts.append("need readings a day apart for the daily trend")
-        return ", ".join(parts)
+        return parts
 
     # ---------- map ----------
     MAP_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "meshmap.html") \
@@ -3000,7 +3274,13 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             room = self.pick_room(room_arg, "/trend [name] post [room]")
             if not room:
                 return
-        if name:
+        me = self.companion_name()
+        want_me = not name or name.lower() in ("companion", "me", "self") or name.lower() in me.lower()
+        if want_me:
+            await self.companion_battery()               # fresh reading, joins the saved ones
+        if want_me and name:
+            names = [me]
+        elif name:
             targets = self.repeaters_matching(name)
             if len(targets) != 1:
                 info("matches: " + ", ".join(c["adv_name"] for c in targets) if targets
@@ -3021,10 +3301,19 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         data = self.battery_readings()
         if names is None:                                # nodes as named now (renamed ones drop out)
             current = {c["adv_name"] for c in self.mc.contacts.values() if c.get("type") in (2, 3)}
-            names = sorted((n for n in data if n in current), key=str.lower)
+            names = [me] + sorted((n for n in data if n in current and n != me), key=str.lower)
         rows = []
         for n in names:
-            tr = self.battery_trend(data.get(n, []))
+            if n == me:
+                tr = self.companion_trend(data.get(n, []))
+                if tr:                                   # solar charged: day/night view too
+                    tr["solar"] = self.battery_trend(data.get(n, []), *self.node_location(n))
+                if not tr:
+                    info(f"{n}: not enough battery readings yet (one is saved every 15 minutes "
+                         "while meshchat runs)")
+                    continue
+            else:
+                tr = self.battery_trend(data.get(n, []), *self.node_location(n))
             if not tr:
                 info(f"{n}: not enough battery readings yet (run /health now and then; "
                      "each check is saved and used here)")
@@ -3046,7 +3335,99 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
                                     [self.trend_text(n, tr, short=True) for n, tr in rows])
         await self.post_to_room(room, posts, "battery trend")
 
+    AUTO_HEALTH_AFTER_SUNSET = 60 * 60                   # seconds: panels give nothing by then
+    AUTO_HEALTH_BEFORE_SUNRISE = 45 * 60
+    AUTO_HEALTH_LATE = 2 * 3600                          # missed by more (asleep, offline): skip
+
+    def auto_health_times(self, now):
+        """[(when, label)] of the dark-sky checks from yesterday to tomorrow, at this
+        companion's position (06:30 / 18:30 without one)."""
+        lat, lon = self.node_location(self.companion_name())
+        out = []
+        for off in (-1, 0, 1):
+            t = now + off * 86400
+            st = sun_times(lat, lon, t) if lat or lon else None
+            if st:
+                rise, sett = st
+            else:
+                lt = time.localtime(t)
+                at = lambda h, m: time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, h, m, 0, 0, 0, -1))
+                rise, sett = at(7, 15), at(17, 30)
+            out.append((rise - self.AUTO_HEALTH_BEFORE_SUNRISE, "before dawn"))
+            out.append((sett + self.AUTO_HEALTH_AFTER_SUNSET, "after dark"))
+        return sorted(out)
+
+    def next_auto_health(self, now, done):
+        """The next check not yet done that is due now (within AUTO_HEALTH_LATE) or later."""
+        for t, label in self.auto_health_times(now):
+            key = time.strftime("%Y-%m-%d ", time.localtime(t)) + label
+            if t >= now - self.AUTO_HEALTH_LATE and key not in done:
+                return t, label, key
+        return None
+
+    async def auto_health_loop(self):
+        """While meshchat runs, check every repeater after dark and before dawn (the
+        battery reads at rest then), logging the readings for /trend."""
+        done = self._auto_done
+        while True:
+            now = time.time()
+            nxt = self.next_auto_health(now, done) if self.settings.get("auto_health", True) else None
+            if nxt is None or nxt[0] > now:              # wake at least every 10 min: suspend,
+                wait = 600 if nxt is None else nxt[0] - now   # clock changes, /health auto off
+                await asyncio.sleep(min(wait, 600))
+                continue
+            _, label, key = nxt
+            done.add(key)
+            if self.connected:
+                await self.auto_health_check(label)
+
+    async def auto_health_check(self, label):
+        targets = self.health_targets(quiet=True)
+        if not targets:
+            return
+        got, failed = [], []
+        for attempt in range(2):                         # one retry, 5 min later, for no answer
+            for c in targets:
+                try:
+                    st, err = await self.get_status(c)
+                except Exception:
+                    st = None
+                if not st:
+                    failed.append(c)
+                    continue
+                got.append(f"{c['adv_name']} {st['bat'] / 1000:.2f} V")
+                self.log("STAT", "health", c["adv_name"],
+                         f"bat {st['bat']} mV, up {st['uptime']} s, noise {st['noise_floor']}, "
+                         f"snr {st['last_snr']}, queue {st['tx_queue_len']}")
+            if not failed or attempt:
+                break
+            targets, failed = failed, []
+            await asyncio.sleep(300)
+        miss = f"; no answer: {', '.join(c['adv_name'] for c in failed)}" if failed else ""
+        info(f"{DIM}{label} battery check: {', '.join(got) or 'nothing'}{miss} (/trend){RESET}")
+
+    def cmd_health_auto(self, words):
+        on = self.settings.get("auto_health", True)
+        if words and words[0] in ("on", "off"):
+            on = words[0] == "on"
+            self.settings["auto_health"] = on
+            save_settings(self.settings)
+        elif words:
+            info("usage: /health auto [on|off]")
+            return
+        if not on:
+            info("automatic battery checks off")
+            return
+        now = time.time()
+        nxt = self.next_auto_health(now, self._auto_done)
+        when = time.strftime("%a %H:%M", time.localtime(max(nxt[0], now))) if nxt else "?"
+        info(f"automatic battery checks on: an hour after sunset and 45 min before sunrise, "
+             f"while meshchat runs (next: {nxt[1] if nxt else '?'} {when})")
+
     async def cmd_health(self, query):
+        if query.lower().split()[:1] == ["auto"]:
+            self.cmd_health_auto(query.lower().split()[1:])
+            return
         if query:
             targets = self.repeaters_matching(query)
         else:
@@ -3607,6 +3988,8 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
                 await self.cmd_private_key()
             elif cmd in ("/companion", "/settings") and arg.lower().split()[:1] == ["rxgain"]:
                 await self.cmd_rxgain(arg.split()[1:])
+            elif cmd in ("/companion", "/settings") and arg.lower().split()[:1] == ["gps"]:
+                await self.cmd_gps(arg.split()[1:])
             elif cmd in ("/companion", "/settings") and arg.lower().split()[:1] == ["agc"]:
                 await self.cmd_agc(arg.split()[1:])
             elif cmd == "/notify":
@@ -3629,6 +4012,8 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
                 await self.cmd_companion()
             elif cmd in ("/voice", "/."):
                 self.cmd_voice(arg)
+            elif cmd in ("/help", "/h", "/?") and arg.strip():
+                self.cmd_help_search(arg)
             elif cmd in ("/help", "/h", "/?"):
                 print(f"{BOLD}meshchat {VERSION}{RESET}  {DIM}(/update for the newest; "
                       f"github.com/{UPDATE_REPO}){RESET}")
@@ -4078,6 +4463,8 @@ async def main():
         await chat.load()
         await chat.sync_clock()
         chat.spawn(chat.check_update())             # once a day: is a newer version published?
+        chat.spawn(chat.companion_battery_logger())  # companion battery every 15 min, for /trend
+        chat.spawn(chat.auto_health_loop())          # repeaters after dark and before dawn
         chat.spawn(chat.voice.load(quiet=True))     # get the voice model ready in the background
         info(f"meshchat {VERSION}, connected to {mc.self_info.get('name', '?')}: {len(mc.contacts)} contacts, "
              f"{len(chat.channels)} channels. /help for commands, Tab to complete.")
