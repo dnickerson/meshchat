@@ -142,7 +142,7 @@ MAX_BYTES = 150                         # MeshCore text messages are limited to 
 def fit(text, limit=MAX_BYTES):
     """Cut text to what one radio message holds (bytes, without splitting a character)."""
     return text.encode()[:limit].decode(errors="ignore")
-VERSION = "1.0.1"                       # set by package/release.sh
+VERSION = "1.1.0"                       # set by package/release.sh
 UPDATE_REPO = "dnickerson/meshchat"     # GitHub repository whose releases /update installs
 FROZEN = getattr(sys, "frozen", False)   # True when running as a packaged single-file program
 if FROZEN:
