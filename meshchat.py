@@ -75,6 +75,11 @@ Repeaters and rooms
                      this companion)
   /neighbors <name>  which repeaters a repeater hears directly, with signal quality
                      (repeaters only; room servers don't keep this list)
+  /gps <name> [on | off | wait | setloc | advert none|share|prefs]
+                     a repeater's GPS: fix and satellites, saved position and
+                     whether its adverts include it (needs admin). wait: check
+                     every 30 s until it has a fix; setloc: save the GPS position
+                     (only with a fix); advert prefs: adverts send the saved position
   /admin <name> [password]
                      the repeater's own command line (get tx, clock sync, advert ...);
                      the password is saved once it works. /done to leave.
@@ -170,6 +175,7 @@ CONTACT_TYPES = {1: "chat", 2: "repeater", 3: "room", 4: "sensor"}
 TXT_CLI_DATA = 1                        # message type a repeater uses for command-line replies
 MAX_CHANNELS = 40
 ADMIN_REPLY_TIMEOUT = 8.0
+GPS_WAIT_EVERY, GPS_WAIT_MAX = 30, 15 * 60   # /gps <name> wait: poll interval, give up after
 TRACE_DEFAULT_TIMEOUT = 7.5
 TRACE_PROBE_GAP = 0.25
 
@@ -177,10 +183,10 @@ COMMANDS = ["/to", "/ch", "/back", "/contacts", "/channels", "/flood", "/retries
             "/refresh", "/history", "/showadverts", "/heard", "/info", "/analyze",
             "/trace", "/bestpath", "/path",
             "/add", "/remove", "/bat", "/health", "/admin", "/room", "/done",
-            "/manage", "/ping", "/telemetry", "/location", "/neighbors", "/discover",
+            "/manage", "/ping", "/telemetry", "/location", "/neighbors", "/gps", "/discover",
             "/advert", "/notify", "/bot", "/report", "/trend", "/map", "/companion", "/voice", "/update", "/version", "/help", "/quit"]
 CONTACT_ARG_CMDS = {"/manage", "/ping", "/telemetry", "/to", "/heard", "/info", "/remove", "/trace", "/bestpath", "/path"}
-REPEATER_ARG_CMDS = {"/bat", "/health", "/admin", "/room", "/neighbors"}  # complete repeater/room names
+REPEATER_ARG_CMDS = {"/bat", "/health", "/admin", "/room", "/neighbors", "/gps"}  # complete repeater/room names
 ADMIN_COMMANDS = [
     "ver", "clock", "clock sync", "advert", "neighbors", "gps", "gps off", "gps setloc",
     "get tx", "get radio", "get repeat", "get advert.interval", "get flood.advert.interval",
@@ -678,6 +684,7 @@ class Chat:
         self._bg_tasks = set()
         self._auto_done = set()   # automatic battery checks already run ("YYYY-MM-DD label")
         self._admin_waiters = {}  # public_key -> list[asyncio.Future]
+        self._cli_capture = {}    # public_key -> list[Future]: replies read by code, not shown
 
     # ---------- state & helpers ----------
     def dm_contact(self, key):
@@ -1896,6 +1903,12 @@ class Chat:
         name = self.contact_name(m["pubkey_prefix"])
         sender = self.mc.get_contact_by_key_prefix(m["pubkey_prefix"])
         if m.get("txt_type") == TXT_CLI_DATA:            # a repeater's reply to an /admin command
+            waiting = [f for f in self._cli_capture.get(sender["public_key"], []) if not f.done()] \
+                if sender else []
+            if waiting:                                  # asked by a command like /gps
+                waiting[0].set_result(m["text"])
+                self.log("IN", "admin", name, m["text"].replace("\n", " | "))
+                return
             if sender:
                 for fut in self._admin_waiters.get(sender["public_key"], []):
                     if not fut.done():
@@ -2822,6 +2835,150 @@ class Chat:
             if st:
                 return st, None
         return None, "no answer to status request"
+
+    async def repeater_cli(self, c, line, timeout=ADMIN_REPLY_TIMEOUT):
+        """Send one line to a repeater's command line (needs an admin login) and return its
+        reply without the leading '> ', or None when it doesn't answer."""
+        key = c["public_key"]
+        fut = asyncio.get_running_loop().create_future()
+        queue = self._cli_capture.setdefault(key, [])
+        queue.append(fut)
+        try:
+            self.log("OUT", "admin", f"me -> {c['adv_name']}", line)
+            ev = await self.mc.commands.send_cmd(c, line)
+            if ev is None or ev.type == EventType.ERROR:
+                return None
+            reply = await asyncio.wait_for(fut, timeout)
+            return reply.strip().removeprefix(">").strip()
+        except asyncio.TimeoutError:
+            return None
+        finally:
+            if fut in queue:
+                queue.remove(fut)
+            if not queue:
+                self._cli_capture.pop(key, None)
+
+    @staticmethod
+    def gps_fix(reply):
+        """Read the repeater's answer to 'gps' (e.g. "on, active, fix, 7 sats") as
+        (state, text): state is "fix", "nofix", "off", "none" (no GPS) or "?"."""
+        r = (reply or "").strip().lower()
+        m = re.search(r"(\d+)\s*sat", r)
+        sats = f"{m.group(1)} satellite{'s' if m.group(1) != '1' else ''}" if m else ""
+        if r.startswith("off"):
+            return "off", "off"
+        if "no fix" in r:
+            return "nofix", "no fix yet" + (f" ({sats} seen)" if sats else "")
+        if "fix" in r:
+            return "fix", "fix" + (f", {sats}" if sats else "")
+        if "find" in r or "unknown" in r or "not" in r:
+            return "none", "no GPS on this repeater"
+        return "?", reply or "?"
+
+    ADVERT_POLICY = {"none": "location not included in adverts",
+                     "share": "adverts send the live GPS position",
+                     "prefs": "adverts send the saved position"}
+
+    async def cmd_repeater_gps(self, arg):
+        words = arg.split()
+        action = ""
+        if len(words) > 2 and words[-2].lower() == "advert" and words[-1].lower() in self.ADVERT_POLICY:
+            action, words = f"advert {words[-1].lower()}", words[:-2]
+        elif len(words) > 1 and words[-1].lower() in ("on", "off", "wait", "setloc", "status"):
+            action, words = words[-1].lower(), words[:-1]
+        name = " ".join(words)
+        if not name:
+            info("usage: /gps <repeater> [on | off | wait | setloc | advert none|share|prefs]   "
+                 "(this companion's GPS: /companion gps)")
+            return
+        targets = self.repeaters_matching(name)
+        if len(targets) != 1:
+            info("matches: " + ", ".join(c["adv_name"] for c in targets) if targets
+                 else f"no repeater matching '{name}'")
+            return
+        c = targets[0]
+        rn = c["adv_name"]
+        ok, responded = await self.login(c, quiet=True, require_admin=True)
+        if not ok:
+            info(f"{RED}{rn}: " + ("login refused" if responded else "no answer to login"))
+            return
+        if not self.sessions.get(c["public_key"], {}).get("admin"):
+            info(f"{RED}{rn}: needs an admin login{RESET}; use /admin {rn} <password> once to save it")
+            return
+
+        async def ask(line):
+            reply = await self.repeater_cli(c, line)
+            if reply is None:
+                info(f"{RED}{rn} didn't answer '{line}'")
+            return reply
+
+        if action in ("on", "off") or action.startswith("advert "):
+            reply = await ask(f"gps {action}")
+            if reply is None:
+                return
+            print(f"   {rn}: {reply or 'OK'}")
+            if action == "on":
+                info("a first fix can take several minutes with a view of the sky; "
+                     f"/gps {rn} wait checks until it has one")
+            elif action.startswith("advert"):
+                info(f"others see the change at its next advert (or send one now: /admin {rn}, "
+                     "then advert)")
+            return
+
+        reply = await ask("gps")
+        if reply is None:
+            return
+        state, text = self.gps_fix(reply)
+        if action == "wait" and state == "nofix":
+            info(f"waiting for {rn}'s GPS fix: checking every {GPS_WAIT_EVERY} s, "
+                 f"for up to {GPS_WAIT_MAX // 60} min")
+            print(f"   {DIM}{stamp()}{RESET} {rn}: {text}")
+            deadline, last = time.monotonic() + GPS_WAIT_MAX, text
+            while state == "nofix" and time.monotonic() < deadline:
+                await asyncio.sleep(GPS_WAIT_EVERY)
+                reply = await self.repeater_cli(c, "gps")
+                if reply is None:
+                    continue
+                state, text = self.gps_fix(reply)
+                if text != last:
+                    print(f"   {DIM}{stamp()}{RESET} {rn}: {text}")
+                    last = text
+            if state == "nofix":
+                info(f"{YELLOW}{rn} still has no fix after {GPS_WAIT_MAX // 60} min "
+                     "(antenna inside a box or without a view of the sky?)")
+        colour = GREEN if state == "fix" else YELLOW if state in ("nofix", "off") else RED
+        print(f"   {BOLD}{rn}{RESET} GPS: {colour}{text}{RESET}")
+        self.log("STAT", "gps", rn, reply.replace("\n", " | "))
+        if state == "none":
+            return
+        if action == "setloc":
+            if state != "fix":
+                info(f"{YELLOW}not saved: the GPS has no fix yet" +
+                     (f" (turn it on: /gps {rn} on)" if state == "off" else f" (/gps {rn} wait)"))
+                return
+            r = await ask("gps setloc")
+            if r is None:
+                return
+            print(f"   {rn}: {r or 'OK'}")
+
+        lat, lon = await ask("get lat"), await ask("get lon")
+        try:
+            la, lo = float(lat), float(lon)
+            pos = f"{la:.6f}, {lo:.6f}" if (la or lo) else "not set"
+        except (TypeError, ValueError):
+            pos = f"{lat}, {lon}"
+        print(f"   saved position: {pos}")
+        pol = await ask("gps advert")
+        if pol is not None:
+            key = next((k for k in self.ADVERT_POLICY if k in pol.lower()), None)
+            print(f"   adverts: {pol}" + (f" ({self.ADVERT_POLICY[key]})" if key else ""))
+            if key == "none" and pos != "not set":
+                info(f"to show this position on the mesh: /gps {rn} advert prefs")
+        if state == "fix" and action != "setloc":
+            info(f"/gps {rn} setloc saves the GPS position; then GPS off saves solar power "
+                 "(with advert prefs the saved position is still sent)")
+        elif state == "nofix" and action != "wait":
+            info(f"a fix can take several minutes; /gps {rn} wait checks until it has one")
 
     async def cmd_bat(self, query):
         targets = self.repeaters_matching(query)
@@ -4137,6 +4294,8 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
                     await self.telemetry()
             elif cmd in ("/neighbors", "/neighbours"):
                 await self.cmd_neighbors(arg)
+            elif cmd == "/gps":
+                await self.cmd_repeater_gps(arg)
             elif cmd == "/discover":
                 await self.cmd_discover(arg)
             elif cmd == "/location":
