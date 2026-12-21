@@ -54,8 +54,9 @@ Mesh and routes
                      which adverts FROM OTHER nodes to show as they arrive (saved)
 
 Repeaters and rooms
-  /health [name]     battery, uptime, noise, signal and queue of every repeater
-                     and room heard this week (or just the one named)
+  /health [name|all] battery, uptime, noise, signal and queue of this mesh's repeaters
+                     and rooms heard this week: those within 10 km, or with a saved
+                     password (all: the wider region's too; name: just that one)
   /health auto [on|off]
                      check them all by itself an hour after sunset and 45 minutes
                      before sunrise, while meshchat runs: battery readings with no
@@ -177,6 +178,7 @@ CONTACT_TYPES = {1: "chat", 2: "repeater", 3: "room", 4: "sensor"}
 TXT_CLI_DATA = 1                        # message type a repeater uses for command-line replies
 MAX_CHANNELS = 40
 ADMIN_REPLY_TIMEOUT = 8.0
+LOCAL_RADIUS_KM = 10      # /health, /report and the automatic checks: repeaters this close are "this mesh"
 GPS_WAIT_EVERY, GPS_WAIT_MAX = 30, 15 * 60   # /gps <name> wait: poll interval, give up after
 TRACE_DEFAULT_TIMEOUT = 7.5
 TRACE_PROBE_GAP = 0.25
@@ -2995,16 +2997,35 @@ class Chat:
             else:
                 print(f"   {c['adv_name']:<28} {RED}{err}{RESET}")
 
-    def health_targets(self, quiet=False):
-        """Every repeater and room heard in the last week (a status check needs no password)."""
+    def is_local(self, c):
+        """Part of this mesh rather than the wider region: a saved password, or within
+        LOCAL_RADIUS_KM of this companion, or (no position to tell) a known route to it."""
+        if self.has_saved_password(c):
+            return True
+        me = self.mc.self_info or {}
+        if self.has_loc(c) and (me.get("adv_lat") or me.get("adv_lon")):
+            return self.distance_m(me["adv_lat"], me["adv_lon"], c["adv_lat"], c["adv_lon"]) \
+                < LOCAL_RADIUS_KM * 1000
+        return c.get("out_path_len", -1) >= 0
+
+    def health_targets(self, quiet=False, everyone=False):
+        """The repeaters and rooms of this mesh (everyone: the wider region's too) heard in
+        the last week (a status check needs no password)."""
         now = time.time()
         nodes = [c for c in self.mc.contacts.values() if c.get("type") in (2, 3)]
+        far = 0
+        if not everyone:
+            mine = [c for c in nodes if self.is_local(c)]
+            far, nodes = len(nodes) - len(mine), mine
         targets = [c for c in nodes if now - self.last_heard(c) < 7 * 86400 or self.has_saved_password(c)]
         targets.sort(key=lambda c: c["adv_name"].lower())
         old = len(nodes) - len(targets)
         if old and not quiet:
             info(f"{DIM}skipping {old} repeater{'s' if old != 1 else ''}/room{'s' if old != 1 else ''} "
                  f"not heard for a week (check one with /health <name>){RESET}")
+        if far and not quiet:
+            info(f"{DIM}skipping {far} repeater{'s' if far != 1 else ''}/room{'s' if far != 1 else ''} "
+                 f"of the wider region (/health all checks them too){RESET}")
         return targets
 
     def pick_room(self, arg, usage):
@@ -3376,8 +3397,21 @@ const ago = t => { if (!t) return "never"; const s = Date.now() / 1000 - t;
   return s < 120 ? "just now" : s < 7200 ? Math.round(s / 60) + " min ago" :
          s < 172800 ? Math.round(s / 3600) + " h ago" : Math.round(s / 86400) + " days ago"; };
 // set the view before adding layers: Leaflet's renderer has no bounds until the map has a view
-const pts = D.nodes.map(n => [n.lat, n.lon]).concat(D.walk.map(w => [w.lat, w.lon]));
+// open on the neighborhood (within 15 km of this companion) when it has company there;
+// zoom out for the rest
+const me = D.nodes.find(n => n.kind === "self");
+const near = me ? D.nodes.filter(n => map.distance([me.lat, me.lon], [n.lat, n.lon]) < 15000) : [];
+const shown = near.length > 1 && near.length < D.nodes.length ? near : D.nodes;
+const pts = shown.map(n => [n.lat, n.lon]).concat(D.walk.map(w => [w.lat, w.lon]));
 if (pts.length) map.fitBounds(pts, {padding: [60, 60], maxZoom: 18}); else map.setView([0, 0], 2);
+if (shown !== D.nodes) {
+  const all = L.latLngBounds(D.nodes.map(n => [n.lat, n.lon]));
+  const btn = L.control({position: "topleft"});
+  btn.onAdd = () => { const b = el("button", "box", "show all");
+    b.style.position = "static"; b.style.cursor = "pointer"; b.style.border = "0"; b.style.font = "inherit";
+    b.onclick = () => map.fitBounds(all, {padding: [60, 60]}); return b; };
+  btn.addTo(map);
+}
 const byKey = {}, groupOf = {};
 const kindGroup = k => groupOf[k] || (groupOf[k] = L.layerGroup().addTo(map));
 for (const n of D.nodes) {
@@ -3398,7 +3432,8 @@ function relabel() {
   for (const n of D.nodes) n.marker.unbindTooltip();
   const px = n => map.latLngToContainerPoint([n.lat, n.lon]);
   const groups = [];
-  for (const n of D.nodes.filter(n => map.hasLayer(kindGroup(n.kind)))) {
+  const view = map.getBounds().pad(0.1);        // label what's on screen, not the whole region
+  for (const n of D.nodes.filter(n => map.hasLayer(kindGroup(n.kind)) && view.contains([n.lat, n.lon]))) {
     const p = px(n);
     const g = groups.find(g => g.some(o => { const q = px(o); return Math.abs(q.y - p.y) < 22 && Math.abs(q.x - p.x) < 140; }));
     g ? g.push(n) : groups.push([n]);
@@ -3409,7 +3444,7 @@ function relabel() {
     g.slice(1).forEach(n => n.marker.bindTooltip(el("span", "", n.name)));
   }
 }
-map.on("zoomend", relabel);
+map.on("zoomend moveend", relabel);
 for (const l of D.links) {
   const a = byKey[l.a], b = byKey[l.b]; if (!a || !b) continue;
   L.polyline([[a.lat, a.lon], [b.lat, b.lon]], {color: snrCol(l.snr), weight: 3, opacity: .8,
@@ -3713,7 +3748,9 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         if query.lower().split()[:1] == ["auto"]:
             self.cmd_health_auto(query.lower().split()[1:])
             return
-        if query:
+        if query.lower() in ("all", "everyone"):
+            targets = self.health_targets(everyone=True)
+        elif query:
             targets = self.repeaters_matching(query)
         else:
             targets = self.health_targets()
