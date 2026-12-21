@@ -68,8 +68,10 @@ Repeaters and rooms
                      this companion included; /trend companion for just this one:
                      charging or draining now, plus the same day/night figures)
   /trend [name] post [room]   ...and post it to TTRoom (asks first)
-  /map [all]         repeaters and rooms on a map in your browser, with who-hears-whom
-                     links (from /neighbors) and walk-test points (all: companions too)
+  /map [repeaters]   every contact that shares its position on a map in your browser,
+                     like the app's map (tick boxes show/hide each kind), with
+                     who-hears-whom links (from /neighbors) and walk-test points
+                     (repeaters: only repeaters and rooms)
   /bat <name>        battery of a repeater (or every match, e.g. /bat tt)
   /telemetry [name]  battery, temperature, position and sensors of a node (no name:
                      this companion)
@@ -3373,11 +3375,15 @@ const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls)
 const ago = t => { if (!t) return "never"; const s = Date.now() / 1000 - t;
   return s < 120 ? "just now" : s < 7200 ? Math.round(s / 60) + " min ago" :
          s < 172800 ? Math.round(s / 3600) + " h ago" : Math.round(s / 86400) + " days ago"; };
-const pts = [], byKey = {};
+// set the view before adding layers: Leaflet's renderer has no bounds until the map has a view
+const pts = D.nodes.map(n => [n.lat, n.lon]).concat(D.walk.map(w => [w.lat, w.lon]));
+if (pts.length) map.fitBounds(pts, {padding: [60, 60], maxZoom: 18}); else map.setView([0, 0], 2);
+const byKey = {}, groupOf = {};
+const kindGroup = k => groupOf[k] || (groupOf[k] = L.layerGroup().addTo(map));
 for (const n of D.nodes) {
   byKey[n.key] = n;
   const m = L.circleMarker([n.lat, n.lon], {radius: n.kind === "self" ? 9 : 8, color: "#fff", weight: 2,
-             fillColor: COL[n.kind] || "#64748b", fillOpacity: 1}).addTo(map);
+             fillColor: COL[n.kind] || "#64748b", fillOpacity: 1}).addTo(kindGroup(n.kind));
   const p = el("div", "pop"); p.append(el("b", "", n.name), el("br"));
   const row = (k, v) => { if (v === null || v === undefined || v === "") return;
     p.append(el("span", "k", k), document.createTextNode(v), el("br")); };
@@ -3385,7 +3391,6 @@ for (const n of D.nodes) {
   if (n.kind !== "self") row("last heard", ago(n.heard));
   row("battery", n.bat); row("distance", n.dist); row("route", n.route);
   m.bindPopup(p); n.marker = m;
-  pts.push([n.lat, n.lon]);
 }
 // labels: nodes that sit close together on screen share one label, one name per line;
 // regrouped on every zoom
@@ -3393,7 +3398,7 @@ function relabel() {
   for (const n of D.nodes) n.marker.unbindTooltip();
   const px = n => map.latLngToContainerPoint([n.lat, n.lon]);
   const groups = [];
-  for (const n of D.nodes) {
+  for (const n of D.nodes.filter(n => map.hasLayer(kindGroup(n.kind)))) {
     const p = px(n);
     const g = groups.find(g => g.some(o => { const q = px(o); return Math.abs(q.y - p.y) < 22 && Math.abs(q.x - p.x) < 140; }));
     g ? g.push(n) : groups.push([n]);
@@ -3414,16 +3419,19 @@ for (const l of D.links) {
 for (const w of D.walk) {
   L.circleMarker([w.lat, w.lon], {radius: 5, color: "#000", weight: 1, fillColor: w.snr === null ? "#999" :
     snrCol(w.snr), fillOpacity: .9}).bindTooltip(el("span", "", `walk test ${w.time}: SNR ${w.snr ?? "?"}, ${w.hops}`)).addTo(map);
-  pts.push([w.lat, w.lon]);
 }
-if (pts.length) map.fitBounds(pts, {padding: [60, 60], maxZoom: 18}); else map.setView([0, 0], 2);
 relabel();
 document.getElementById("title").textContent = D.title;
 const lg = document.getElementById("legend");
-for (const [k, label] of [["self", "this companion"], ["repeater", "repeater"], ["room", "room server"],
-                          ["companion", "companion"]]) {
-  if (!D.nodes.some(n => n.kind === k)) continue;
-  const d = el("div"); const s = el("span", "dot"); s.style.background = COL[k]; d.append(s, label); lg.append(d);
+for (const [k, label] of [["self", "this companion"], ["repeater", "repeaters"], ["room", "room servers"],
+                          ["companion", "companions"], ["sensor", "sensors"]]) {
+  const count = D.nodes.filter(n => n.kind === k).length;
+  if (!count) continue;
+  const d = el("label"); d.style.display = "block"; d.style.cursor = "pointer";
+  const cb = el("input"); cb.type = "checkbox"; cb.checked = true; cb.style.margin = "0 6px 0 0";
+  cb.onchange = () => { cb.checked ? map.addLayer(kindGroup(k)) : map.removeLayer(kindGroup(k)); relabel(); };
+  const s = el("span", "dot"); s.style.background = COL[k];
+  d.append(cb, s, k === "self" ? label : `${label} (${count})`); lg.append(d);
 }
 if (D.links.length) for (const [c, label] of [["#16a34a", "link SNR 5+ (good)"], ["#ca8a04", "link SNR 0-5"],
                                                ["#dc2626", "link SNR below 0"]]) {
@@ -3435,14 +3443,15 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
 """
 
     async def cmd_map(self, arg):
-        """/map [all]: repeaters and rooms (all: companions too) on a map in the browser."""
+        """/map [repeaters]: every contact with a position (repeaters: only repeaters and
+        rooms) on a map in the browser, like the app's map."""
         await self.mc.ensure_contacts(follow=True)
-        show_all = arg.strip().lower() == "all"
+        show_all = arg.strip().lower() not in ("repeaters", "repeater", "rooms", "infra")
         kinds = {1: "companion", 2: "repeater", 3: "room", 4: "sensor"}
         me = self.mc.self_info or {}
         has_me = bool(me.get("adv_lat") or me.get("adv_lon"))
         bat = {n: r[-1][1] for n, r in self.battery_readings().items() if r}
-        nodes, missing = [], []
+        nodes, missing, hidden = [], [], 0
         if has_me:
             nodes.append({"key": me.get("public_key", "self"), "name": me.get("name", "this companion"),
                           "kind": "self", "lat": me["adv_lat"], "lon": me["adv_lon"]})
@@ -3452,7 +3461,10 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             if c.get("type") not in (2, 3) and not show_all:
                 continue
             if not self.has_loc(c):
-                missing.append(c["adv_name"])
+                if c.get("type") in (2, 3):     # companions often keep their position private
+                    missing.append(c["adv_name"])
+                else:
+                    hidden += 1
                 continue
             n = {"key": c["public_key"], "name": c["adv_name"], "kind": kinds.get(c.get("type"), "node"),
                  "lat": c["adv_lat"], "lon": c["adv_lon"], "heard": self.last_heard(c) or None,
@@ -3507,11 +3519,11 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             pass
         shown = len(nodes) - (1 if has_me else 0)
         if not nodes:
-            info("nothing to map: no repeater or room has shared its position" +
+            info("nothing to map: no contact has shared its position" +
                  (f" ({', '.join(missing)})" if missing else ""))
             return
         data = {"title": f"Mesh map, {time.strftime('%b %d %H:%M')}: {shown} "
-                         f"{'nodes' if show_all else 'repeaters and rooms'}",
+                         f"{'contacts' if show_all else 'repeaters and rooms'}",
                 "nodes": nodes, "links": links, "walk": walk, "missing": missing}
         js = json.dumps(data).replace("</", "<\\/")            # can't close the <script> early
         try:
@@ -3525,6 +3537,9 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
              + (f", {len(walk)} walk tests" if walk else "") + f": {self.MAP_FILE}")
         if missing:
             info(f"{DIM}no position shared by: {', '.join(missing)}{RESET}")
+        if hidden:
+            info(f"{DIM}{hidden} other contact{'s' if hidden != 1 else ''} keep{'s' if hidden == 1 else ''} "
+                 f"their position private{RESET}")
         if shutil.which("xdg-open"):
             try:
                 await asyncio.create_subprocess_exec("xdg-open", self.MAP_FILE,
