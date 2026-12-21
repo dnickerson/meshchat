@@ -4148,7 +4148,7 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             return "(no chat - /to <name> or /ch <n>) > "
         kind, val = self.target
         if kind == "ch":
-            return f"#{self.channels.get(val, f'ch{val}')} > "
+            return f"#{self.channels.get(val, f'ch{val}').lstrip('#')} > "
         c = self.dm_contact(val)
         if c is None:
             return "(contact removed) > "
@@ -4187,7 +4187,7 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         elif self.target is not None:
             kind, val = self.target
             if kind == "ch":
-                parts.append(f"#{escape(self.channels.get(val, f'ch{val}'))}")
+                parts.append(f"#{escape(self.channels.get(val, f'ch{val}').lstrip('#'))}")
             else:
                 c = self.dm_contact(val)
                 if c:
