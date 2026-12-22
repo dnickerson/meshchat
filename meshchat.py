@@ -89,6 +89,8 @@ Repeaters and rooms
 
 This companion
   /companion         its settings: radio, power, battery, clock, channels ...
+  /pubkey [name]     show your public key, or a contact's (part of the name is enough),
+                     and copy it to the clipboard (safe to share)
   /companion key     show its private key (asks first; keep it secret)
   /companion gps [on|off]
                      its GPS receiver (off saves battery; a node that stays put
@@ -121,7 +123,8 @@ Walk-test bot (leave meshchat running at home, walk with another companion)
   /help [words]      this help, or only the parts that mention all the words
                      (e.g. /help battery, /help trend post)    /quit  exit (or Ctrl+D)
 
-Files: a chat log of every message (change with --log, or --no-log); settings, saved
+Files: a chat log of every message and advert, with the repeaters each one came through
+(change with --log, or --no-log); settings, saved
 passwords (readable only by you) and input history in ~/.config/meshchat/.
 With no address given, meshchat finds a nearby companion and remembers it.
 """
@@ -188,8 +191,8 @@ COMMANDS = ["/to", "/ch", "/back", "/contacts", "/channels", "/flood", "/retries
             "/trace", "/bestpath", "/path",
             "/add", "/remove", "/bat", "/health", "/admin", "/room", "/done",
             "/manage", "/ping", "/telemetry", "/location", "/neighbors", "/gps", "/discover",
-            "/advert", "/notify", "/bot", "/report", "/trend", "/map", "/companion", "/voice", "/update", "/version", "/help", "/quit"]
-CONTACT_ARG_CMDS = {"/manage", "/ping", "/telemetry", "/to", "/heard", "/info", "/remove", "/trace", "/bestpath", "/path"}
+            "/advert", "/notify", "/bot", "/report", "/trend", "/map", "/companion", "/pubkey", "/voice", "/update", "/version", "/help", "/quit"]
+CONTACT_ARG_CMDS = {"/manage", "/pubkey", "/ping", "/telemetry", "/to", "/heard", "/info", "/remove", "/trace", "/bestpath", "/path"}
 REPEATER_ARG_CMDS = {"/bat", "/health", "/admin", "/room", "/neighbors", "/gps"}  # complete repeater/room names
 ADMIN_COMMANDS = [
     "ver", "clock", "clock sync", "advert", "neighbors", "gps", "gps off", "gps setloc",
@@ -233,11 +236,13 @@ def log(direction, chat, who, text, log_file=DEFAULT_LOG_FILE):
     if not log_file:
         return
     when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    # one entry, one line: a newline in a message or name must not start a forged entry
+    chat, who, text = (clean_text(re.sub(r"[\r\n]+", " ", str(v))) for v in (chat, who, text))
     try:
         os.makedirs(os.path.dirname(os.path.abspath(log_file)), exist_ok=True)
         fd = os.open(log_file, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as f:
-            f.write(f"{when}  {direction:<4} {chat:<18} {who}: {clean_text(text)}\n")
+            f.write(f"{when}  {direction:<4} {chat:<18} {who}: {text}\n")
     except OSError:
         pass
 
@@ -689,6 +694,7 @@ class Chat:
         self._auto_done = set()   # automatic battery checks already run ("YYYY-MM-DD label")
         self._admin_waiters = {}  # public_key -> list[asyncio.Future]
         self._cli_capture = {}    # public_key -> list[Future]: replies read by code, not shown
+        self._rx_packets = {}     # pkt_hash -> first copy heard of recent adverts and DMs
 
     # ---------- state & helpers ----------
     def dm_contact(self, key):
@@ -1563,6 +1569,54 @@ class Chat:
         n = len(hits)
         print(f"{DIM}{n} match{'es' if n != 1 else ''}; /help for everything{RESET}")
 
+    @staticmethod
+    async def copy_text(text):
+        """Put text on the desktop clipboard; True if a clipboard program took it."""
+        tools = [("xclip", "-selection", "clipboard"), ("xsel", "--clipboard", "--input")]
+        if os.environ.get("WAYLAND_DISPLAY"):
+            tools.insert(0, ("wl-copy",))
+        for tool in tools:
+            if not shutil.which(tool[0]):
+                continue
+            try:
+                # these stay running to serve the clipboard, so don't hold their output open
+                proc = await asyncio.create_subprocess_exec(
+                    *tool, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL)
+                await asyncio.wait_for(proc.communicate(text.encode()), 3)
+                if proc.returncode == 0:
+                    return True
+            except (OSError, asyncio.TimeoutError):
+                pass
+        return False
+
+    async def cmd_pubkey(self, query=""):
+        """Show the full public key of this companion, or of a contact, and copy it."""
+        if query:
+            c = self.find_contact(query)
+            if not c:
+                return
+            key, name = c["public_key"], c["adv_name"]
+            same = [x for x in self.mc.contacts.values() if x["adv_name"].lower() == name.lower()]
+            if len(same) > 1:            # e.g. a reflashed node: don't guess which key is meant
+                info(f"{len(same)} contacts are named {name}; nothing copied:")
+                for x in sorted(same, key=self.last_heard, reverse=True):
+                    t = self.last_heard(x)
+                    print(f"{x['public_key']}  {DIM}{CONTACT_TYPES.get(x.get('type'), '?')}, "
+                          f"last heard {self.ago(time.time() - t) if t else 'never'}{RESET}")
+                return
+        else:
+            key, name = (self.mc.self_info or {}).get("public_key"), self.companion_name()
+        if not key:
+            info(f"{RED}the companion hasn't reported its public key")
+            return
+        info(f"public key of {name}:")
+        print(key)
+        if await self.copy_text(key):
+            info("copied to the clipboard")
+        else:
+            info("couldn't copy it (needs xclip, xsel or wl-copy); select the line above instead")
+
     async def cmd_companion(self):
         """Show the connected companion's settings."""
         c = self.mc.commands
@@ -1582,7 +1636,7 @@ class Chat:
         onoff = lambda v: "on" if v else "off"
         rows = [
             ("name", si.get("name", "?")),
-            ("public key", (si.get("public_key") or "?")[:16] + "..."),
+            ("public key", (si.get("public_key") or "?")[:16] + "...  (/pubkey shows and copies it)"),
             ("hardware", dq.get("model", "?")),
             ("firmware", f"{dq.get('ver', '?')} (built {dq.get('fw_build', '?')})"),
             ("radio", f"{si.get('radio_freq', '?')} MHz, bw {si.get('radio_bw', '?')} kHz, "
@@ -1761,6 +1815,8 @@ class Chat:
             # match each channel message to the raw packet the radio heard, which carries
             # its path: the last hop in it is the repeater that delivered it to us
             self.mc.set_decrypt_channel_logs(True)
+        # raw packets carry the full path of adverts and DMs, which their own events lack
+        self.mc.subscribe(EventType.RX_LOG_DATA, self.on_rx_packet)
         self.mc.subscribe(EventType.ADVERTISEMENT, self.on_advert)
         self.mc.subscribe(EventType.NEW_CONTACT, self.on_new_contact)
         self.mc.subscribe(EventType.CONNECTED, self.on_connected)
@@ -1895,7 +1951,68 @@ class Chat:
         else:                                    # ambiguous names already carry the code
             shown = name if name.startswith(last + " ") else f"{name} ({last})"
         return (f" via {shown}{sig}",
-                f"via {name if known else last}{sig}, path {','.join(self.hop_name(h) for h in hops)}")
+                f"via {name if known else last}{sig}, path {self.full_path(hops)}")
+
+    def full_path(self, hops):
+        """Every hop for the log, first repeater first, keeping the codes next to the names."""
+        return ",".join(self.format_hop(h) for h in hops)
+
+    RX_KEEP = 300            # raw packets remembered
+    RX_DM_MAX_AGE = 120      # seconds between hearing a DM and reading it from the companion
+
+    def on_rx_packet(self, event):
+        """Remember raw adverts and DMs. Not async on purpose: the library then runs it
+        before it handles the advert/message event that follows."""
+        p = event.payload
+        if p.get("payload_typename") not in ("ADVERT", "TEXT_MSG"):
+            return
+        # later copies of a flood came by other repeaters; the node acted on the first one
+        if p["pkt_hash"] not in self._rx_packets:
+            self._rx_packets[p["pkt_hash"]] = {**p, "used": False, "at": time.time()}
+            while len(self._rx_packets) > self.RX_KEEP:
+                del self._rx_packets[next(iter(self._rx_packets))]
+
+    def packet_path(self, p):
+        """Log text for how a raw packet reached us."""
+        sig = f", SNR {p['snr']:+.1f} RSSI {p['rssi']}"
+        hops = self.decode_hops(p["path"], p["path_hash_size"] - 1)
+        if p["route_type"] in (2, 3) and p["payload_typename"] != "ADVERT":
+            # repeaters remove themselves from a routed packet, so it arrives without its path
+            return f"by the sender's saved route (packet doesn't list the repeaters){sig}"
+        if not hops:
+            return f"direct{sig}"
+        return f"via {self.hop_name(hops[-1])}{sig}, path {self.full_path(hops)}"
+
+    def advert_path(self, key):
+        """How the latest advert of this public key arrived ('' if its packet wasn't heard)."""
+        p = next((p for p in reversed(list(self._rx_packets.values()))
+                  if p.get("adv_key") == key), None)
+        return self.packet_path(p) if p else ""
+
+    def dm_path(self, m):
+        """How a DM or room post arrived. The raw packet is encrypted, so it is matched by
+        the first key byte of both ends, the hop count and the SNR."""
+        n = m.get("path_len", 255)
+        flood = n is not None and 0 <= n < 255
+        ends = (self.mc.self_info or {}).get("public_key", "")[:2] + m["pubkey_prefix"][:2]
+        now = time.time()
+        for p in self._rx_packets.values():
+            if (p["payload_typename"] == "TEXT_MSG" and not p["used"]
+                    and now - p["at"] <= self.RX_DM_MAX_AGE
+                    and p["pkt_payload"][:2].hex() == ends
+                    and (p["route_type"] in (0, 1)) == flood
+                    and (not flood or p["path_len"] == n)
+                    and ("SNR" not in m or p["snr"] == m["SNR"])):
+                p["used"] = True
+                return self.packet_path(p)
+        return self.path_missing(m)
+
+    @staticmethod
+    def path_missing(m):
+        n = m.get("path_len", 255)
+        if n is None or not 0 <= n < 255:
+            return "by the sender's saved route (packet doesn't list the repeaters)"
+        return "direct" if n == 0 else f"{n} hop{'s' if n != 1 else ''}, path not captured"
 
     def _mark_unread(self, target):
         if self.target != target or self.admin_key is not None:
@@ -1906,6 +2023,7 @@ class Chat:
         m = event.payload
         name = self.contact_name(m["pubkey_prefix"])
         sender = self.mc.get_contact_by_key_prefix(m["pubkey_prefix"])
+        arrived = self.dm_path(m)
         if m.get("txt_type") == TXT_CLI_DATA:            # a repeater's reply to an /admin command
             waiting = [f for f in self._cli_capture.get(sender["public_key"], []) if not f.done()] \
                 if sender else []
@@ -1930,6 +2048,7 @@ class Chat:
             print(f"{DIM}{stamp(m.get('sender_timestamp'))}{RESET} {MAGENTA}[room {name}]{RESET} "
                   f"{CYAN}{BOLD}{author}{RESET}: {m['text']}")
             self.log("IN", f"room {name}", author, m["text"])
+            self.log("STAT", "heard", author, f"room {name} {arrived}")
             self._mark_unread(("dm", sender["public_key"]))
             self.notify(f"{author} in {name}", m["text"])
             if self.bot_on and sig and self.bot_command(m["text"]):   # walk-test 'stats' posted in a room
@@ -1941,6 +2060,7 @@ class Chat:
         print(f"{DIM}{stamp(m.get('sender_timestamp'))}{RESET} {GREEN}{BOLD}"
               f"{name}{RESET} {DIM}(DM{self.hops(m)}{snr}){RESET}: {m['text']}")
         self.log("IN", "DM", f"{name}{self.hops(m)}{snr}", m["text"])
+        self.log("STAT", "heard", name, f"DM {arrived}")
         self.notify(name, m["text"])
         if sender:
             self.last_dm_key = sender["public_key"]
@@ -1963,8 +2083,7 @@ class Chat:
         print(f"{DIM}{stamp(m.get('sender_timestamp'))}{RESET} {MAGENTA}[{ch}]{RESET}{tag} "
               f"{CYAN}{BOLD}{sender}{RESET}{DIM}{self.hops(m)}{via}{RESET}: {body}")
         self.log("IN", f"#{ch.lstrip('#')}", f"{sender}{self.hops(m)}", body)
-        if heard:
-            self.log("STAT", "heard", sender, f"#{ch.lstrip('#')} {heard}")
+        self.log("STAT", "heard", sender, f"#{ch.lstrip('#')} {heard or self.path_missing(m)}")
         self._mark_unread(("ch", idx))
         self.notify(f"{sender} in {ch}", body, "mention" if mention else "channel")
 
@@ -1978,16 +2097,18 @@ class Chat:
     async def on_advert(self, event):
         key = event.payload.get("public_key", "")
         is_new = key not in self.mc.contacts
+        arrived = self.advert_path(key)
+        arrived = f"; heard {arrived}" if arrived else ""
         await self.mc.ensure_contacts(follow=True)      # pick up the updated/new contact
         c = self.mc.contacts.get(key)
         name = c["adv_name"] if c else key[:12]
         kind = CONTACT_TYPES.get(c["type"], "?") if c else "?"
         if is_new:
-            self.log("ADV", "new node", name, kind)
+            self.log("ADV", "new node", name, f"{kind}{arrived}")
             if self.adverts != "off":
                 print(f"{DIM}{stamp()}{RESET} {YELLOW}{BOLD}~ NEW node: {name}{RESET} {DIM}({kind}){RESET}")
         else:
-            self.log("ADV", "advert", name, f"{kind}, {self.route(c)}")
+            self.log("ADV", "advert", name, f"{kind}, saved route {self.route(c)}{arrived}")
             if self.adverts == "all":
                 print(f"{DIM}{stamp()} ~ advert from {name} ({kind}, {self.route(c)}){RESET}")
 
@@ -1998,7 +2119,8 @@ class Chat:
         name = c.get("adv_name", "?")
         print(f"{DIM}{stamp()}{RESET} {YELLOW}{BOLD}~ NEW node (pending — /add {name}): "
               f"{name}{RESET} {DIM}({kind}){RESET}")
-        self.log("ADV", "new (pending)", name, kind)
+        arrived = self.advert_path(c.get("public_key", ""))
+        self.log("ADV", "new (pending)", name, kind + (f"; heard {arrived}" if arrived else ""))
 
     # ---------- /heard ----------
     @staticmethod
@@ -4089,7 +4211,8 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         except OSError:
             return []
         if needles:
-            lines = [ln for ln in lines if any(n in ln for n in needles)]
+            # STAT lines (paths, batteries ...) are measurements, not part of the conversation
+            lines = [ln for ln in lines if ln[21:25] != "STAT" and any(n in ln for n in needles)]
         return lines[-limit:]
 
     def cmd_history(self, arg):
@@ -4372,6 +4495,8 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
                 await self.cmd_map(arg)
             elif cmd == "/update":
                 await self.cmd_update(arg)
+            elif cmd == "/pubkey":
+                await self.cmd_pubkey(arg)
             elif cmd == "/version":
                 info(f"meshchat {VERSION} ({install_kind()} install); /update checks for a newer one")
             elif cmd == "/advert":
