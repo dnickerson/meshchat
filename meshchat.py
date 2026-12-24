@@ -116,6 +116,9 @@ This companion
   /notify [all|dm|off] [sound on|off]
                      desktop pop-ups: dm (default) = private messages, room posts and
                      channel mentions of you; all = every message; off (saved)
+  /spell [on | off | add <word> | remove <word>]
+                     misspelled words are underlined as you type; F7 fixes the last one
+                     (again: next suggestion, then your spelling). On by default; saved
 
 Walk-test bot (leave meshchat running at home, walk with another companion)
   /bot on <contact>  auto-reply to that contact's messages with how they were heard:
@@ -208,7 +211,7 @@ COMMANDS = ["/to", "/ch", "/back", "/contacts", "/channels", "/flood", "/retries
             "/trace", "/bestpath", "/path",
             "/add", "/remove", "/bat", "/health", "/admin", "/room", "/done",
             "/manage", "/ping", "/telemetry", "/location", "/neighbors", "/gps", "/discover",
-            "/advert", "/notify", "/bot", "/report", "/trend", "/map", "/companion", "/pubkey", "/voice", "/update", "/version", "/help", "/quit"]
+            "/advert", "/notify", "/spell", "/bot", "/report", "/trend", "/map", "/companion", "/pubkey", "/voice", "/update", "/version", "/help", "/quit"]
 CONTACT_ARG_CMDS = {"/manage", "/pubkey", "/ping", "/telemetry", "/to", "/heard", "/info", "/remove", "/trace", "/bestpath", "/path"}
 REPEATER_ARG_CMDS = {"/bat", "/health", "/admin", "/room", "/neighbors", "/gps"}  # complete repeater/room names
 ADMIN_COMMANDS = [
@@ -450,6 +453,133 @@ class SafeFileHistory(FileHistory):
             if pw is not None:
                 string = f"{cmd} {name}"
         super().append_string(string)
+
+
+# ---------- spell check ----------
+SPELL_FILES = ("/usr/share/dict/words", "/usr/share/dict/american-english")
+SPELL_JARGON = set("""meshcore meshchat meshtastic lora repeater repeaters treetops rx tx snr rssi dbi dbm
+    advert adverts unscoped telemetry firmware bluetooth esp heltec wifi gps mqtt app apps ok lol yall y'all
+    haha hmm yep nope gonna wanna gotta btw fyi thx pls hi hey ack pong bot bots online offline email
+    emoji solar noon admin""".split())
+SPELL_COMMON = set("""the be to of and a in that have it for not on with he as you do at this but his by from
+    they we say her she or an will my one all would there their what so up out if about who get which go me
+    when make can like time no just him know take people into year your good some could them see other than
+    then now look only come its over think also back after use two how our work first well way even new want
+    because any these give day most us is are was were been has had did said does going here where why very
+    much more really still should through before again between both down off too yes please thanks tomorrow
+    today tonight morning night message received receive heard hear test signal antenna battery house tree
+    near local right left until while might maybe probably definitely separate weather channel room""".split())
+
+
+def spell_cost(a, b, limit=2.0):
+    """How different two words are; the usual slips (swapped or doubled letters, a wrong
+    vowel) count a little less than other changes. More than limit: limit + 1."""
+    if abs(len(a) - len(b)) > limit:
+        return limit + 1
+    before, prev = None, list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        cur = [i]
+        for j, y in enumerate(b, 1):
+            drop = 0.8 if i > 1 and a[i - 2] == x else 1
+            add = 0.8 if j > 1 and b[j - 2] == y else 1
+            swap = 0 if x == y else 0.9 if x in "aeiou" and y in "aeiou" else 1
+            best = min(prev[j] + drop, cur[j - 1] + add, prev[j - 1] + swap)
+            if i > 1 and j > 1 and x == b[j - 2] and a[i - 2] == y and x != y:
+                best = min(best, before[j - 2] + 0.8)
+            cur.append(best)
+        if min(cur) > limit:
+            return limit + 1
+        before, prev = prev, cur
+    return prev[-1]
+
+
+class Speller:
+    """Finds misspelled words with the system's word list; works offline."""
+
+    def __init__(self, files=SPELL_FILES):
+        self.files = files
+        self.words = None            # loaded when first needed; an empty set: no word list
+        self.extra = set()           # the user's own words, and names on the mesh
+
+    def load(self):
+        if self.words is None:
+            self.words = set()
+            for path in self.files:
+                try:
+                    with open(path, encoding="utf-8", errors="ignore") as f:
+                        self.words = {w.strip().lower() for w in f} | SPELL_JARGON
+                    break
+                except OSError:
+                    continue
+        return self.words
+
+    def knows(self, word):
+        w = word.lower()
+        if w.endswith("'s"):
+            w = w[:-2]
+        return len(w) < 2 or w in self.load() or w in self.extra
+
+    def mistakes(self, text, cursor=None):
+        """[(start, word)] of misspelled words, without the one being typed at the cursor.
+        Codes, links, @mentions, #channels, CAPITALS and names in mid-sentence are skipped."""
+        if not self.load():
+            return []
+        text = text.replace("\u2019", "'")
+        plain = re.sub(r"@\[[^\]]*\]", lambda m: " " * len(m.group()), text)
+        out = []
+        for tok in re.finditer(r"\S+", plain):
+            if re.search(r"[0-9@#/\\_=<>]|\w\.\w", tok.group()):
+                continue
+            starts = not plain[:tok.start()].strip() or plain[:tok.start()].rstrip()[-1] in ".!?"
+            for m in re.finditer(r"[^\W\d_]+(?:'[^\W\d_]+)*", tok.group()):
+                w, at = m.group(), tok.start() + m.start()
+                if not w.isascii() or (w[1:] != w[1:].lower()) or (w[0].isupper() and not (starts and m.start() == 0)):
+                    continue
+                if cursor is not None and at < cursor <= at + len(w) and cursor == len(text):
+                    continue
+                if not self.knows(w):
+                    out.append((at, w))
+        return out
+
+    def suggest(self, word, count=4):
+        """The most likely intended words, best first."""
+        w = word.lower()
+        found = []
+        for c in self.load() | self.extra:
+            if abs(len(c) - len(w)) > 2 or not (c[:1] == w[:1] or c[:1] in w[1:2] or c[1:2] == w[:1]):
+                continue
+            cost = spell_cost(w, c)
+            if cost <= (2 if len(w) > 4 else 1):
+                found.append((cost - (0.5 if c in SPELL_COMMON else 0), c[:1] != w[:1], "'" in c, c))
+        best = [c for *_, c in sorted(found)[:count]]
+        return [c[:1].upper() + c[1:] for c in best] if word[:1].isupper() else best
+
+
+def spell_lexer(chat):
+    """Underlines misspelled words in the input line."""
+    from prompt_toolkit.lexers import Lexer
+
+    class SpellLexer(Lexer):
+        def invalidation_hash(self):             # redraw when the cursor leaves a word, too
+            try:
+                at = get_app().current_buffer.cursor_position
+            except Exception:
+                at = None
+            return at, chat.spell_active(), len(chat.speller.extra)
+
+        def lex_document(self, document):
+            def line(n):
+                text = document.lines[n]
+                if n or not chat.spell_active(text):
+                    return [("", text)]
+                parts, at = [], 0
+                for start, word in chat.speller.mistakes(text, document.cursor_position):
+                    parts += [("", text[at:start]), ("ansired underline", text[start:start + len(word)])]
+                    at = start + len(word)
+                return parts + [("", text[at:])]
+            return line
+
+    return SpellLexer()
 
 
 class ChatCompleter(Completer):
@@ -763,6 +893,8 @@ class Chat:
         self.bot_tests = []                                       # this session's results
         self.link_changes = 0     # times the link to the companion dropped or came back
         self.report_pending = set()   # keys of people whose "report" is being prepared
+        self.speller = Speller()
+        self._spell_cycle = None  # the word F7 is changing and its suggestions
         self.last_report = None   # (time, entries, how many answered) of the last mesh check
         self.report_lock = asyncio.Lock()
         self._kept = None         # messages of /channels keep, loaded when first needed
@@ -4799,6 +4931,79 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             return f"room:{c['adv_name']} > "
         return f"@{c['adv_name']} > "
 
+    # ---------- spell check ----------
+    def spell_active(self, text=""):
+        """Only messages are checked: not commands, repeater admin lines or passwords."""
+        return self.settings.get("spell", True) and not self.asking and self.admin_key is None \
+            and not text.lstrip().startswith("/")
+
+    def spell_names(self):
+        """Words that are right here: the user's own, and names of contacts and channels."""
+        names = " ".join([c["adv_name"] for c in self.mc.contacts.values()] + list(self.channels.values()))
+        self.speller.extra = {w.lower() for w in re.findall(r"[A-Za-z']{2,}", names)} | \
+            set(self.settings.get("spell_words", []))
+
+    def spell_fix(self, buf):
+        """F7: replace the misspelled word at or before the cursor (else the next one) by the
+        best suggestion; again: by the next suggestion, and finally the word as typed."""
+        text = buf.text
+        if self._spell_cycle and self._spell_cycle["text"] == text:
+            cyc = self._spell_cycle
+            cyc["i"] = (cyc["i"] + 1) % len(cyc["options"])
+        else:
+            self._spell_cycle = None
+            bad = self.speller.mistakes(text) if self.spell_active(text) else []
+            if not bad:
+                return
+            before = [b for b in bad if b[0] <= buf.cursor_position]
+            start, word = before[-1] if before else bad[0]
+            options = self.speller.suggest(word)
+            cyc = self._spell_cycle = {"start": start, "len": len(word), "word": word,
+                                       "options": options + [word], "i": 0}
+        new, start = cyc["options"][cyc["i"]], cyc["start"]
+        cursor = buf.cursor_position
+        buf.text = cyc["text"] = text[:start] + new + text[start + cyc["len"]:]
+        buf.cursor_position = cursor + len(new) - cyc["len"] if cursor >= start + cyc["len"] else start + len(new)
+        cyc["len"] = len(new)
+
+    def spell_hint(self):
+        """Toolbar text: the choices after F7, or that F7 has something to fix."""
+        try:
+            buf = get_app().current_buffer
+        except Exception:
+            return ""
+        cyc = self._spell_cycle
+        if cyc and cyc["text"] == buf.text:
+            if len(cyc["options"]) == 1:
+                return f"no suggestion for {escape(cyc['word'])}"
+            return "F7: " + " ".join(f"<b>[{escape(o)}]</b>" if i == cyc["i"] else escape(o)
+                                     for i, o in enumerate(cyc["options"]))
+        bad = self.speller.mistakes(buf.text, buf.cursor_position) if self.spell_active(buf.text) else []
+        return f"F7 fixes: {escape(bad[-1][1])}" if bad else ""
+
+    def cmd_spell(self, arg):
+        """/spell [on | off | add <word> | remove <word>]"""
+        words = arg.split()
+        own = self.settings.get("spell_words", [])
+        if words in (["on"], ["off"]):
+            self.settings["spell"] = words[0] == "on"
+        elif len(words) == 2 and words[0] == "add":
+            self.settings["spell_words"] = sorted(set(own) | {words[1].lower()})
+        elif len(words) == 2 and words[0] == "remove":
+            self.settings["spell_words"] = [w for w in own if w != words[1].lower()]
+        elif words:
+            info("usage: /spell [on | off | add <word> | remove <word>]")
+            return
+        if words:
+            save_settings(self.settings)
+            self.spell_names()
+        own = self.settings.get("spell_words", [])
+        if not self.speller.load():
+            info(f"{YELLOW}no word list on this computer, so no spell check (install the package wamerican)")
+            return
+        info(f"spell check {'on' if self.settings.get('spell', True) else 'off'}; F7 fixes an underlined word"
+             + (f"; your words: {', '.join(own)}" if own else ""))
+
     def rprompt_text(self):
         try:
             text = get_app().current_buffer.text
@@ -4825,6 +5030,9 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             parts.append("<ansiyellow>transcribing...</ansiyellow>")
         elif vs == "loading":
             parts.append("<ansiyellow>loading voice model...</ansiyellow>")
+        hint = self.spell_hint()
+        if hint:
+            parts.insert(1, f"<ansiyellow>{hint}</ansiyellow>")
         adm = self.admin_contact()
         if adm is not None:
             parts.append(f"<ansicyan>admin:{escape(adm['adv_name'])} ({escape(self.route(adm))})</ansicyan>")
@@ -4954,6 +5162,8 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
                 await self.cmd_agc(arg.split()[1:])
             elif cmd == "/notify":
                 self.cmd_notify(arg)
+            elif cmd == "/spell":
+                self.cmd_spell(arg)
             elif cmd == "/bot":
                 self.cmd_bot(arg)
             elif cmd == "/report":
@@ -5531,10 +5741,17 @@ async def main():
             completer=ChatCompleter(chat),
             complete_while_typing=False,
             history=SafeFileHistory(HISTORY_FILE, chat),
+            lexer=spell_lexer(chat),
             rprompt=chat.rprompt_text,
             bottom_toolbar=chat.toolbar_text,
         )
+        @kb.add("f7")
+        def _(event):
+            chat.spell_names()
+            chat.spell_fix(event.current_buffer)
+
         chat.prompt_session = session
+        chat.spell_names()
         with patch_stdout(raw=True):
             while True:
                 try:
