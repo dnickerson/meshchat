@@ -33,6 +33,10 @@ Contacts
   /contacts          list contacts                 /channels   list channels
   /channels add #name | remove <name>
                      join or leave a hashtag channel (e.g. /channels add #test)
+  /channels keep [#name [off]]
+                     keep the last 50 messages of a hashtag channel, so that anyone can
+                     send this companion "missed <name>" and privately get up to 10 they
+                     haven't been sent yet (once per 10 min each; no name: list; saved)
   /manage <name> [action]
                      everything about a contact: type, position and distance, last
                      advert, hops away, routes, public key. Actions: ping, telemetry,
@@ -754,6 +758,11 @@ class Chat:
         self.bot_tests = []                                       # this session's results
         self.last_report = None   # (time, entries, how many answered) of the last mesh check
         self.report_lock = asyncio.Lock()
+        self._kept = None         # messages of /channels keep, loaded when first needed
+        self._missed_asked = {}   # key -> (time of last "missed" request, already told to wait)
+        self._missed_times = []   # times of answered "missed" requests, for the hourly limit
+        self._missed_seen = {}    # (key, channel) -> messages already sent to that person
+        self._missed_lock = asyncio.Lock()
         self.bot_last = {}                                        # key -> time of last reply
         self.voice = Voice()
         self.voice_busy = False      # a voice recording is starting, running or being recognized
@@ -2274,7 +2283,10 @@ class Chat:
         if sender:
             self.last_dm_key = sender["public_key"]
             self._mark_unread(("dm", sender["public_key"]))
-            if self.bot_on and sender["public_key"] in self.bot_allow:
+            wanted = self.missed_request(m["text"]) if sender.get("type") == 1 else None
+            if wanted:
+                self.spawn(self.send_missed(sender, wanted, m.get("sender_timestamp")))
+            elif self.bot_on and sender["public_key"] in self.bot_allow:
                 self.spawn(self.bot_reply(sender, m))
 
     async def on_channel(self, event):
@@ -2294,8 +2306,153 @@ class Chat:
                           f"{CYAN}{BOLD}{sender}{RESET}{DIM}{self.hops(m)}{via}{RESET}: {body}")
         self.log("IN", f"#{ch.lstrip('#')}", f"{sender}{self.hops(m)}", body)
         self.log("STAT", "heard", sender, f"#{ch.lstrip('#')} {heard or self.path_missing(m)}")
+        self.keep_message(ch, sender, body, m.get("sender_timestamp"))
         self._mark_unread(("ch", idx))
         self.notify(f"{sender} in {ch}", body, "mention" if mention else "channel")
+
+    # ---------- /channels keep: catch-up for people who missed channel messages ----------
+    KEEP_COUNT = 50                  # messages kept per channel
+    MISSED_MAX = 10                  # messages sent per request
+    MISSED_EVERY = 600               # seconds between requests by the same person
+    MISSED_PER_HOUR = 12             # requests answered per hour, everyone together
+
+    def kept_channels(self):
+        return self.settings.get("keep_channels", [])
+
+    def kept_file(self):
+        return os.path.join(os.path.dirname(SETTINGS_FILE), "kept.json")
+
+    def load_kept(self):
+        """{channel: [[time, sender, text], ...]}, oldest first."""
+        if self._kept is None:
+            try:
+                with open(self.kept_file(), encoding="utf-8") as f:
+                    self._kept = json.load(f)
+            except (OSError, ValueError):
+                self._kept = {}
+        return self._kept
+
+    def keep_message(self, channel, sender, text, sent=None):
+        """Remember a message of a kept channel (across restarts)."""
+        channel = channel.lower()
+        if channel not in self.kept_channels():
+            return
+        now = time.time()
+        when = sent if sent and now - 7 * 86400 < sent < now + 60 else now    # their clock may be off
+        kept = self.load_kept()
+        kept[channel] = (kept.get(channel, []) + [[int(when), sender, " ".join(text.split())]])[-self.KEEP_COUNT:]
+        self.save_kept()
+
+    def save_kept(self):
+        try:
+            tmp = self.kept_file() + ".tmp"
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+                json.dump(self._kept, f)
+            os.replace(tmp, self.kept_file())
+        except OSError as e:
+            info(f"{YELLOW}couldn't save the kept messages: {e}")
+
+    def missed_request(self, text):
+        """The kept channel a private "missed [channel]" asks for, "?" if it has to be named
+        (or isn't kept), or None if the message is something else ("missed you!")."""
+        words = (text or "").strip().lower().rstrip(" .!?").split()
+        kept = self.kept_channels()
+        if not kept or not words or words[0] != "missed" or len(words) > 2:
+            return None
+        if len(words) == 1:
+            return kept[0] if len(kept) == 1 else "?"
+        name = "#" + words[1].lstrip("#")
+        return name if name in kept else "?" if words[1].startswith("#") else None
+
+    async def send_missed(self, person, channel, sent=None):
+        """Privately send someone the kept messages they haven't been sent yet."""
+        now, key = time.time(), person["public_key"]
+        if sent and 600 < now - sent < 7 * 86400:        # asked long ago (we were offline)
+            return
+        last, warned = self._missed_asked.get(key, (0, False))
+        self._missed_times = [t for t in self._missed_times if now - t < 3600]
+        wait = self.MISSED_EVERY - (now - last)
+        if wait > 0 or len(self._missed_times) >= self.MISSED_PER_HOUR:
+            if not warned:                               # say so once, then stay quiet
+                self._missed_asked[key] = (last if wait > 0 else now, True)
+                await self.send_dm(person, "[bot] missed: please wait "
+                                   f"{max(1, round(wait / 60)) if wait > 0 else 10} min before asking again")
+            return
+        if channel == "?":
+            self._missed_asked[key] = (now - self.MISSED_EVERY + 5, False)      # may ask again at once
+            await self.send_dm(person, fit("[bot] send: missed <channel>. Channels: " +
+                                           ", ".join(self.kept_channels())))
+            return
+        self._missed_asked[key] = (now, False)
+        self._missed_times.append(now)
+        async with self._missed_lock:                    # one person at a time
+            seen = self._missed_seen.setdefault((key, channel), [])
+            new = [e for e in self.load_kept().get(channel, []) if e not in seen and e[1] != person["adv_name"]]
+            if not new:
+                await self.send_dm(person, f"[bot] {channel}: nothing new")
+                return
+            older = len(new) - self.MISSED_MAX
+            new = new[-self.MISSED_MAX:]
+            head = f"[bot] {channel}, last {len(new)}" + (f" ({older} older not sent)" if older > 0 else "") + ": "
+            for post in self.missed_posts(head, new):
+                res = await self.send_dm(person, post) or {}
+                if not res.get("delivered"):             # out of reach: don't waste airtime
+                    info(f"{YELLOW}{person['adv_name']} didn't confirm; stopped sending missed messages")
+                    return
+            seen[:] = self.load_kept().get(channel, [])[-self.KEEP_COUNT:] if older <= 0 else seen + new
+
+    @staticmethod
+    def missed_posts(head, entries):
+        """The messages packed into as few radio messages as possible, long ones split."""
+        posts, cur = [], head
+        today = time.strftime("%Y%m%d")
+        for when, sender, text in entries:
+            t = time.localtime(when)
+            piece = time.strftime("%H:%M" if time.strftime("%Y%m%d", t) == today else "%b %d %H:%M", t)
+            piece += f" {sender}: {text}"
+            if cur and cur != head:
+                if len((cur + " | " + piece).encode()) <= MAX_BYTES:
+                    cur += " | " + piece
+                    continue
+                posts.append(cur)
+                cur = ""
+            cur += piece
+            while len(cur.encode()) > MAX_BYTES:
+                part = fit(cur)
+                posts.append(part)
+                cur = cur[len(part):]
+        return posts + ([cur] if cur else [])
+
+    def cmd_keep(self, words):
+        """/channels keep [#name [off]]"""
+        kept = self.kept_channels()
+        if not words:
+            info("kept channels: " + (", ".join(kept) or "none") +
+                 '. Anyone can send this companion "missed <channel>" to catch up')
+            return
+        name = "#" + words[0].lstrip("#").lower()
+        if len(words) > 1:
+            if words[1].lower() != "off" or len(words) > 2:
+                info("usage: /channels keep [#name [off]]")
+                return
+            if name not in kept:
+                info(f"{name} isn't kept")
+                return
+            self.settings["keep_channels"] = [k for k in kept if k != name]
+            save_settings(self.settings)
+            self.load_kept().pop(name, None)
+            self.save_kept()
+            info(f"{name} is no longer kept; its stored messages were deleted")
+            return
+        # only hashtag channels: anyone may ask for the messages, so never a private channel's
+        if not any(n.lower() == name for n in self.channels.values()):
+            info(f"{name} isn't a hashtag channel on this companion (/channels add {name})")
+            return
+        if name not in kept:
+            self.settings["keep_channels"] = kept + [name]
+            save_settings(self.settings)
+        info(f'keeping the last {self.KEEP_COUNT} messages of {name} from now on. Anyone can send this '
+             f'companion a private message "missed {name[1:]}" to catch up')
 
     @staticmethod
     def route(c):
@@ -4348,6 +4505,8 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         ev = await self.mc.commands.send_chan_msg(idx, text)
         if ev.type == EventType.ERROR:
             info(f"{RED}channel send failed: {ev.payload}")
+        else:
+            self.keep_message(self.channels[idx], (self.mc.self_info or {}).get("name", "me"), text)
 
     # ---------- commands ----------
     def split_contact_and_rest(self, arg):
@@ -4379,8 +4538,11 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
     async def cmd_channels(self, arg):
         """/channels add #name | remove <name>: join or leave a hashtag channel."""
         words = arg.split()
+        if words and words[0].lower() == "keep":
+            self.cmd_keep(words[1:])
+            return
         if len(words) != 2 or words[0].lower() not in ("add", "join", "remove", "leave"):
-            info("usage: /channels add #name   or   /channels remove <name>")
+            info("usage: /channels add #name, /channels remove <name>, or /channels keep [#name [off]]")
             return
         if words[0].lower() in ("add", "join"):
             name = "#" + words[1].lstrip("#")
@@ -4414,6 +4576,8 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             info(f"{RED}the companion refused: {ev.payload}")
             return
         self.channels.pop(idx, None)
+        if name.lower() in self.kept_channels():
+            self.cmd_keep([name, "off"])
         if self.target == ("ch", idx):
             self.set_target(("ch", 0))
         info(f"removed {name}")
