@@ -131,6 +131,8 @@ Files: a chat log of every message and advert, with the repeaters each one came 
 (change with --log, or --no-log); settings, saved
 passwords (readable only by you) and input history in ~/.config/meshchat/.
 With no address given, meshchat finds a nearby companion and remembers it.
+For a companion on a USB cable (USB companion firmware): meshchat usb, or its port, e.g.
+meshchat /dev/ttyACM0. It waits for the companion and reconnects if it is unplugged.
 """
 
 import argparse
@@ -730,6 +732,7 @@ class Chat:
     def __init__(self, mc, log_file=DEFAULT_LOG_FILE):
         self.mc = mc
         self.log_file = log_file
+        self.link = "Bluetooth"   # or "USB"
         self.channels = {}      # idx -> name
         self.target = None      # ("dm", public_key) or ("ch", idx)
         self.prev_target = None
@@ -2027,7 +2030,7 @@ class Chat:
         self.connected = True
         self.invalidate_ui()
         if was_down:
-            info(f"{GREEN}Bluetooth reconnected; syncing contacts and stored messages...")
+            info(f"{GREEN}{self.link} reconnected; syncing contacts and stored messages...")
             await self.mc.ensure_contacts(follow=True)
             n = await self.fetch_stored()
             if n:
@@ -2037,7 +2040,7 @@ class Chat:
         self.connected = False
         self.sessions.clear()
         self.invalidate_ui()
-        info(f"{YELLOW}Bluetooth disconnected; waiting to reconnect...")
+        info(f"{YELLOW}{self.link} disconnected; waiting to reconnect...")
 
     async def fetch_stored(self):
         """Fetch every message waiting on the companion; returns how many there were.
@@ -4547,8 +4550,9 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         return HTML(f"<{color}>{used}/{limit} B</{color}>")
 
     def toolbar_text(self):
-        ble = "<ansigreen>BLE:ok</ansigreen>" if self.connected else "<ansired>BLE:disconnected</ansired>"
-        parts = [ble]
+        link = "BLE" if self.link == "Bluetooth" else self.link
+        parts = [f"<ansigreen>{link}:ok</ansigreen>" if self.connected
+                 else f"<ansired>{link}:disconnected</ansired>"]
         vs = self.voice.state
         if vs == "listening":
             bar = "#" * round(self.voice.level * 10)
@@ -5101,6 +5105,68 @@ def parse_args(argv):
     return p.parse_args(argv)
 
 
+# ---------- USB ----------
+def is_usb_address(address):
+    """True for "usb" (find the port) or a serial port path such as /dev/ttyACM0."""
+    return (address or "").lower() == "usb" or (address or "").startswith("/dev/")
+
+
+def usb_ports():
+    """Serial ports of USB devices, by their stable names where the system has them."""
+    import glob
+    return sorted(glob.glob("/dev/serial/by-id/*")) or sorted(
+        glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*"))
+
+
+async def wait_for_usb(address):
+    """The serial port to use, waiting until the companion is plugged in and may be opened.
+    None if it can't be chosen (several devices) or the user gives up (Ctrl+C)."""
+    told = None
+    while True:
+        ports = usb_ports() if address.lower() == "usb" else \
+            [address] if os.path.exists(address) else []
+        if len(ports) > 1:
+            info(f"{RED}several USB serial devices; start meshchat with the companion's port:")
+            for port in ports:
+                print(f"   meshchat {port}")
+            return None
+        if ports and os.access(ports[0], os.R_OK | os.W_OK):
+            return ports[0]
+        why = "no permission to use " + ports[0] + " (run: sudo usermod -aG dialout $USER, then " \
+              "log out and in)" if ports else "no companion found on USB; plug it in"
+        if why != told:
+            told = why
+            info(f"{YELLOW}{why}. Waiting... (Ctrl+C to quit)")
+        try:
+            await asyncio.sleep(3)
+        except asyncio.CancelledError:
+            return None
+
+
+async def connect_usb(port):
+    """Connect over USB. If the link drops, the library retries every second, for good."""
+    try:
+        return await MeshCore.create_serial(port, only_error=True, auto_reconnect=True,
+                                            max_reconnect_attempts=10**9)
+    except Exception as e:
+        info(f"{RED}could not open {port}: {e}")
+        return None
+
+
+def report_usb_loss(mc, chat):
+    """Tell the chat as soon as the USB link drops; while it is retrying, the library
+    itself reports only the reconnection."""
+    manager = mc.connection_manager
+
+    async def lost(reason="unknown"):
+        was_up = manager.is_connected
+        await manager.handle_disconnect(reason)
+        if was_up and not manager.is_connected:
+            await chat.on_disconnected(None)
+
+    manager.connection.set_disconnect_callback(lost)
+
+
 async def main():
     args = parse_args(sys.argv[1:])
     if args.help:
@@ -5125,37 +5191,55 @@ async def main():
         await voice_test(args.voice_test)
         return
 
-    if not await ensure_bluetooth():
-        return
     settings = load_settings()
     address = args.address or settings.get("address") or DEFAULT_ADDRESS
+    usb = is_usb_address(address)
+    if not usb and not await ensure_bluetooth():
+        return
     if not address:
         address = await find_companion()
         if not address:
             return
     log_file = None if args.no_log else (args.log_file or settings.get("log_file") or DEFAULT_LOG_FILE)
 
-    mac = await bt_mac_for(address)
-    if mac is None:                            # never seen by this computer: look for it
-        mac = await scan_for_mac(address)
-    if mac and await bt_is_paired(mac) is False:
-        info(f"{address} isn't paired with this computer yet")
-        if not await pair_companion(mac, args.pin):
-            info(f"{RED}not paired; can't connect. Run meshchat again to retry.")
+    mac = None
+    if usb:
+        if other_meshchat_running():
+            info(f"{RED}another meshchat is already running; quit it first")
             return
-    info(f"connecting to {address} over Bluetooth...")
-    mc = await connect(address)
-    if mc is None:
-        info(f"{RED}could not connect. Is your phone still connected to the companion? "
-             "(Try --scan to list nearby BLE devices.)")
-        return
+        port = await wait_for_usb(address)
+        if not port:
+            return
+        info(f"connecting to {port} over USB...")
+        mc = await connect_usb(port)
+        if mc is None:
+            info(f"{RED}no answer. Does the companion have the USB companion firmware?")
+            return
+    else:
+        mac = await bt_mac_for(address)
+        if mac is None:                            # never seen by this computer: look for it
+            mac = await scan_for_mac(address)
+        if mac and await bt_is_paired(mac) is False:
+            info(f"{address} isn't paired with this computer yet")
+            if not await pair_companion(mac, args.pin):
+                info(f"{RED}not paired; can't connect. Run meshchat again to retry.")
+                return
+        info(f"connecting to {address} over Bluetooth...")
+        mc = await connect(address)
+        if mc is None:
+            info(f"{RED}could not connect. Is your phone still connected to the companion? "
+                 "(Try --scan to list nearby BLE devices.)")
+            return
     chat = None
     try:
-        mac = mac or await bt_mac_for(address)
+        mac = mac or (None if usb else await bt_mac_for(address))
         if not args.address and not settings.get("address"):
             settings["address"] = address          # remember the companion for next time
             save_settings(settings)
         chat = Chat(mc, log_file=log_file)
+        if usb:
+            chat.link = "USB"
+            report_usb_loss(mc, chat)
         await chat.load()
         await chat.sync_clock()
         chat.spawn(chat.check_update())             # once a day: is a newer version published?
