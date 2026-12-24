@@ -118,7 +118,9 @@ Walk-test bot (leave meshchat running at home, walk with another companion)
                      SNR, RSSI, hops, route back, distance (if it shares position).
                      They text: anything = signal test, "stats" = their summary,
                      "ping" = round-trip time, "trace" = signal at each repeater
-                     on the way, "help" = this list. The setting is saved.
+                     on the way, "report" = battery of every repeater and room (a
+                     check up to 30 minutes old is reused), "help" = this list. The
+                     setting is saved.
   /bot off | add <contact> | remove <contact> | stats
                      Every test is also saved to walktest.csv (for a coverage map).
 
@@ -750,6 +752,8 @@ class Chat:
         self.bot_on = self.settings.get("bot_on", False)          # walk-test auto-replies
         self.bot_allow = set(self.settings.get("bot_allow", []))  # public keys it answers
         self.bot_tests = []                                       # this session's results
+        self.last_report = None   # (time, entries, how many answered) of the last mesh check
+        self.report_lock = asyncio.Lock()
         self.bot_last = {}                                        # key -> time of last reply
         self.voice = Voice()
         self.voice_busy = False      # a voice recording is starting, running or being recognized
@@ -1362,7 +1366,7 @@ class Chat:
     def bot_command(text):
         """'stats' / 'help' if the message is one of the bot's commands ("Stats." counts)."""
         word = (text or "").strip().lower().strip(" .!?,")
-        return word if word in ("stats", "help", "ping", "trace") else ("help" if (text or "").strip() == "?" else "")
+        return word if word in ("stats", "help", "ping", "trace", "report") else ("help" if (text or "").strip() == "?" else "")
 
     async def bot_reply(self, sender, m, in_room=None):
         """Answer a walk-test message with how well it was heard, and record it."""
@@ -1380,7 +1384,11 @@ class Chat:
             return
         if text == "help":
             await self.send_dm(sender, "[bot] Any msg = signal test. Also: stats = your summary, "
-                                       "ping = round-trip time, trace = signal at each repeater")
+                                       "ping = round-trip time, trace = signal at each repeater, "
+                                       "report = batteries")
+            return
+        if text == "report":
+            await self.bot_report(sender)
             return
         if text in ("ping", "trace") and in_room:
             await self.send_dm(sender, f"[bot] send '{text}' to me privately, not in {in_room}")
@@ -3397,6 +3405,54 @@ class Chat:
         for p in posts:
             await self.send_dm(room, p)
 
+    async def check_mesh(self, targets):
+        """Check each target and keep the result for report_posts() and the bot's "report"."""
+        entries, answered = [], 0
+        for c in targets:
+            st, err = await self.get_status(c)
+            name = c["adv_name"]
+            if not st:
+                entries.append(f"{name} NO ANSWER")
+                continue
+            answered += 1
+            pct = battery_pct(st["bat"])
+            flags = []
+            if pct < 20:
+                flags.append("LOW BATTERY")
+            if st["uptime"] < 3600:
+                flags.append("restarted")
+            if st["noise_floor"] > -95:
+                flags.append("noisy")
+            entries.append(f"{name} {pct}%" + (" " + " ".join(flags) if flags else ""))
+            self.log("STAT", "health", name,
+                     f"bat {st['bat']} mV, up {st['uptime']} s, noise {st['noise_floor']}, "
+                     f"snr {st['last_snr']}, queue {st['tx_queue_len']}")
+        self.last_report = (time.time(), entries, answered)
+
+    def report_posts(self, head):
+        """The last check_mesh() result as short messages."""
+        when, entries, answered = self.last_report
+        ok = "all answered" if answered == len(entries) else f"{answered} of {len(entries)} answered"
+        return self.pack_posts(f"{head}{time.strftime('%b %d %H:%M', time.localtime(when))}, {ok}: ", entries)
+
+    BOT_REPORT_FRESH = 30 * 60       # seconds a report is reused instead of checking again
+
+    async def bot_report(self, sender):
+        """Answer "report": battery of every repeater and room, checked at most every 30 min."""
+        def fresh():
+            return self.last_report and time.time() - self.last_report[0] < self.BOT_REPORT_FRESH
+        if not fresh():
+            targets = self.health_targets(quiet=True)
+            if not targets:
+                await self.send_dm(sender, "[bot] report: no repeaters to check")
+                return
+            await self.send_dm(sender, f"[bot] report: checking {len(targets)} nodes, this can take a few minutes")
+            async with self.report_lock:                 # two people asking share one check
+                if not fresh():
+                    await self.check_mesh(targets)
+        for post in self.report_posts("[bot] "):
+            await self.send_dm(sender, post)
+
     async def cmd_report(self, arg):
         """Check every repeater and room, then post a short mesh health report to a room."""
         room = self.pick_room(arg, "/report [room]")
@@ -3407,32 +3463,12 @@ class Chat:
             info("no repeaters or rooms to check")
             return
         info(f"checking {len(targets)} repeaters and rooms for the report...")
-        entries, answered = [], 0
         try:
-            for c in targets:
-                st, err = await self.get_status(c)
-                name = c["adv_name"]
-                if not st:
-                    entries.append(f"{name} NO ANSWER")
-                    continue
-                answered += 1
-                pct = battery_pct(st["bat"])
-                flags = []
-                if pct < 20:
-                    flags.append("LOW BATTERY")
-                if st["uptime"] < 3600:
-                    flags.append("restarted")
-                if st["noise_floor"] > -95:
-                    flags.append("noisy")
-                entries.append(f"{name} {pct}%" + (" " + " ".join(flags) if flags else ""))
-                self.log("STAT", "health", name,
-                         f"bat {st['bat']} mV, up {st['uptime']} s, noise {st['noise_floor']}, "
-                         f"snr {st['last_snr']}, queue {st['tx_queue_len']}")
+            await self.check_mesh(targets)
         except (asyncio.CancelledError, KeyboardInterrupt):
             info("report cancelled; nothing posted")
             return
-        ok = "all answered" if answered == len(targets) else f"{answered} of {len(targets)} answered"
-        posts = self.pack_posts(f"Mesh health {time.strftime('%b %d %H:%M')}, {ok}: ", entries)
+        posts = self.report_posts("Mesh health ")
         await self.post_to_room(room, posts, "report (battery % per node)")
 
     # ---------- battery trend from the log ----------
