@@ -18,6 +18,10 @@ Chatting
                      members who are offline. The password is saved once it works.
   /back              go back to the last person who messaged you, or the previous chat
   /history [n]       recent lines of the current chat from the chat log
+  /split [right | below | off]
+                     open a second pane for everything outside the current chat: other
+                     channels and people, all adverts, paths, battery readings (needs
+                     the kitty terminal with allow_remote_control, or tmux)
   /refresh  (/r)     collect messages waiting on the companion
   /retries [d] [f]   delivery attempts for private messages: d along the saved route,
                      then f by flood (default 4 3; saved)
@@ -29,6 +33,10 @@ Contacts
   /contacts          list contacts                 /channels   list channels
   /channels add #name | remove <name>
                      join or leave a hashtag channel (e.g. /channels add #test)
+  /channels keep [#name [off]]
+                     keep the last 50 messages of a hashtag channel, so that anyone can
+                     send this companion "missed <name>" and privately get up to 10 they
+                     haven't been sent yet (once per 10 min each; no name: list; saved)
   /manage <name> [action]
                      everything about a contact: type, position and distance, last
                      advert, hops away, routes, public key. Actions: ping, telemetry,
@@ -114,7 +122,9 @@ Walk-test bot (leave meshchat running at home, walk with another companion)
                      SNR, RSSI, hops, route back, distance (if it shares position).
                      They text: anything = signal test, "stats" = their summary,
                      "ping" = round-trip time, "trace" = signal at each repeater
-                     on the way, "help" = this list. The setting is saved.
+                     on the way, "report" = battery of every repeater and room (a
+                     check up to 30 minutes old is reused), "help" = this list. The
+                     setting is saved.
   /bot off | add <contact> | remove <contact> | stats
                      Every test is also saved to walktest.csv (for a coverage map).
 
@@ -127,6 +137,8 @@ Files: a chat log of every message and advert, with the repeaters each one came 
 (change with --log, or --no-log); settings, saved
 passwords (readable only by you) and input history in ~/.config/meshchat/.
 With no address given, meshchat finds a nearby companion and remembers it.
+For a companion on a USB cable (USB companion firmware): meshchat usb, or its port, e.g.
+meshchat /dev/ttyACM0. It waits for the companion and reconnects if it is unplugged.
 """
 
 import argparse
@@ -134,13 +146,17 @@ import asyncio
 import csv
 import builtins
 from html import escape
+import hashlib
 import json
 import math
 import os
 import random
+import select
+import shlex
 import shutil
 import re
 import sys
+import tempfile
 import time
 
 from meshcore import MeshCore, EventType
@@ -150,6 +166,7 @@ from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.formatted_text import HTML
 from prompt_toolkit.history import FileHistory
 from prompt_toolkit.patch_stdout import patch_stdout
+from prompt_toolkit.utils import get_cwidth
 
 DEFAULT_ADDRESS = ""   # built-in companion address (empty: use the saved or scanned one)
 MAX_BYTES = 150                         # MeshCore text messages are limited to about this
@@ -187,7 +204,7 @@ TRACE_DEFAULT_TIMEOUT = 7.5
 TRACE_PROBE_GAP = 0.25
 
 COMMANDS = ["/to", "/ch", "/back", "/contacts", "/channels", "/flood", "/retries",
-            "/refresh", "/history", "/showadverts", "/heard", "/info", "/analyze",
+            "/refresh", "/history", "/split", "/showadverts", "/heard", "/info", "/analyze",
             "/trace", "/bestpath", "/path",
             "/add", "/remove", "/bat", "/health", "/admin", "/room", "/done",
             "/manage", "/ping", "/telemetry", "/location", "/neighbors", "/gps", "/discover",
@@ -218,17 +235,79 @@ def clean_text(s):
     return _CONTROL.sub("", s) if isinstance(s, str) else s
 
 
-def print(*args, **kwargs):
-    """print() that keeps meshchat's own colours but drops any other control sequence, so
-    names and messages from the mesh can't move the cursor, retitle the window, etc."""
+def clean_screen(s):
+    """Keep meshchat's own colours but drop any other control sequence, so names and
+    messages from the mesh can't move the cursor, retitle the window, etc."""
+    parts, codes = _SGR.split(s), _SGR.findall(s)
+    return "".join(clean_text(p) + (codes[i] if i < len(codes) else "") for i, p in enumerate(parts))
+
+
+_WRAP_UNIT = re.compile(r"(?:\x1b\[[0-9;]*m|[^\s,])*(?:,|\s+|$)")   # may break after a space or comma
+
+
+def wrap_screen(s, width):
+    """Wrap text at spaces and commas (paths have no spaces), ignoring colour codes and
+    counting emoji as two columns. Continuation lines are indented: under the text after a
+    time, or under the second column of a "name    description" line. A word longer than a line (a key, a link)
+    is left for the terminal to wrap, so that it still copies in one piece."""
+    if width < 10:
+        return s
+    cols = lambda t: sum(max(0, get_cwidth(ch)) for ch in _SGR.sub("", t))
     out = []
-    for a in args:
-        if isinstance(a, str):
-            parts = _SGR.split(a)
-            codes = _SGR.findall(a)
-            a = "".join(clean_text(p) + (codes[i] if i < len(codes) else "") for i, p in enumerate(parts))
-        out.append(a)
-    builtins.print(*out, **kwargs)
+    for line in s.expandtabs(4).split("\n"):
+        if cols(line) <= width:
+            out.append(line)
+            continue
+        plain = _SGR.sub("", line)
+        lead = len(plain) - len(plain.lstrip())
+        column = re.match(r"\s*\S+(?: \S+)*\s{2,}(?=\S)", plain)
+        if re.match(r"\d\d:\d\d ", plain):
+            indent = 6
+        elif column and cols(column.group()) <= width // 2:
+            indent = cols(column.group())
+        else:
+            indent = min(lead if lead > 10 else lead + 2, width // 2)
+        cur, used, empty = "", 0, True               # empty: no word on this line yet
+        for unit in _WRAP_UNIT.findall(line):
+            core = unit.rstrip()
+            n = cols(core)
+            if n and not empty and used + n > width:
+                out.append(cur.rstrip())
+                cur, used, empty = " " * indent, indent, True
+            dropped = used + cols(unit) > width and unit != core
+            if dropped:                              # its trailing spaces don't fit
+                unit = core
+            cur, used = cur + unit, used + cols(unit)
+            if dropped and not (empty and not n):    # so the next word must not follow it here
+                used = max(used, width)
+            if used > width:                         # where the terminal's own wrapping ends
+                used = (used - 1) % width + 1
+            empty = empty and not n
+        out.append(cur)
+    return "\n".join(out)
+
+
+def help_lines(lines):
+    """Help lines as written, or in a narrow window with each description joined into one
+    line, so that it wraps to the window instead of breaking twice."""
+    if shutil.get_terminal_size().columns >= 90:
+        return list(lines)
+    out = []
+    for line in lines:
+        described = out and re.match(r" {15,}\S|\s+\S+(?: \S+)*\s{2,}\S", out[-1])
+        if re.match(r" {15,}\S", line) and described:
+            out[-1] += " " + line.strip()
+        else:
+            out.append(line)
+    return out
+
+
+def print(*args, **kwargs):
+    """print() with every text argument passed through clean_screen, wrapped to the window."""
+    args = [clean_screen(a) if isinstance(a, str) else a for a in args]
+    if len(args) == 1 and isinstance(args[0], str) and sys.__stdout__ and sys.__stdout__.isatty():
+        args[0] = wrap_screen(args[0], shutil.get_terminal_size().columns)
+    builtins.print(*args, **kwargs)
 
 
 def log(direction, chat, who, text, log_file=DEFAULT_LOG_FILE):
@@ -663,7 +742,9 @@ class Chat:
     def __init__(self, mc, log_file=DEFAULT_LOG_FILE):
         self.mc = mc
         self.log_file = log_file
+        self.link = "Bluetooth"   # or "USB"
         self.channels = {}      # idx -> name
+        self.channel_keys = {}  # idx -> secret key (16 bytes)
         self.target = None      # ("dm", public_key) or ("ch", idx)
         self.prev_target = None
         self.last_dm_key = None
@@ -680,6 +761,16 @@ class Chat:
         self.bot_on = self.settings.get("bot_on", False)          # walk-test auto-replies
         self.bot_allow = set(self.settings.get("bot_allow", []))  # public keys it answers
         self.bot_tests = []                                       # this session's results
+        self.link_changes = 0     # times the link to the companion dropped or came back
+        self.report_pending = set()   # keys of people whose "report" is being prepared
+        self.last_report = None   # (time, entries, how many answered) of the last mesh check
+        self.report_lock = asyncio.Lock()
+        self._kept = None         # messages of /channels keep, loaded when first needed
+        self._missed_asked = {}   # key -> (time of last "missed" request, already told to wait)
+        self._missed_listed = {}  # key -> time they were last sent the list of channels
+        self._missed_times = []   # times of answered "missed" requests, for the hourly limit
+        self._missed_seen = {}    # (key, channel) -> messages already sent to that person
+        self._missed_lock = asyncio.Lock()
         self.bot_last = {}                                        # key -> time of last reply
         self.voice = Voice()
         self.voice_busy = False      # a voice recording is starting, running or being recognized
@@ -694,6 +785,8 @@ class Chat:
         self._auto_done = set()   # automatic battery checks already run ("YYYY-MM-DD label")
         self._admin_waiters = {}  # public_key -> list[asyncio.Future]
         self._cli_capture = {}    # public_key -> list[Future]: replies read by code, not shown
+        self.split_fd = None      # pipe to the /split pane while it is open
+        self.split_tty = None     # that pane's terminal device, to ask its width
         self._rx_packets = {}     # pkt_hash -> first copy heard of recent adverts and DMs
 
     # ---------- state & helpers ----------
@@ -1290,7 +1383,7 @@ class Chat:
     def bot_command(text):
         """'stats' / 'help' if the message is one of the bot's commands ("Stats." counts)."""
         word = (text or "").strip().lower().strip(" .!?,")
-        return word if word in ("stats", "help", "ping", "trace") else ("help" if (text or "").strip() == "?" else "")
+        return word if word in ("stats", "help", "ping", "trace", "report") else ("help" if (text or "").strip() == "?" else "")
 
     async def bot_reply(self, sender, m, in_room=None):
         """Answer a walk-test message with how well it was heard, and record it."""
@@ -1308,7 +1401,11 @@ class Chat:
             return
         if text == "help":
             await self.send_dm(sender, "[bot] Any msg = signal test. Also: stats = your summary, "
-                                       "ping = round-trip time, trace = signal at each repeater")
+                                       "ping = round-trip time, trace = signal at each repeater, "
+                                       "report = batteries")
+            return
+        if text == "report":
+            await self.bot_report(sender)
             return
         if text in ("ping", "trace") and in_room:
             await self.send_dm(sender, f"[bot] send '{text}' to me privately, not in {in_room}")
@@ -1564,7 +1661,7 @@ class Chat:
             if sec != shown:
                 print(f"{BOLD}{sec}{RESET}" if sec else "")
                 shown = sec
-            for line in ls:
+            for line in help_lines(ls):
                 print(pat.sub(lambda m: f"{YELLOW}{m.group(0)}{RESET}", line))
         n = len(hits)
         print(f"{DIM}{n} match{'es' if n != 1 else ''}; /help for everything{RESET}")
@@ -1701,6 +1798,133 @@ class Chat:
 
     def log(self, direction, chat, who, text):
         log(direction, chat, who, text, log_file=self.log_file)
+        if direction == "STAT" and chat in ("heard", "bat", "health"):
+            self.side(f"{DIM}{stamp()}   {chat} {who}: {text}{RESET}")
+
+    # ---------- /split ----------
+    def side(self, text):
+        """Write a line to the /split pane; False if there is none (then show it here)."""
+        if self.split_fd is None:
+            return False
+        data = (wrap_screen(clean_screen(text), self.split_width()) + "\n").encode("utf-8", "replace")
+        try:
+            return os.write(self.split_fd, data) == len(data)
+        except BlockingIOError:                  # pane not reading (e.g. paused with Ctrl+S)
+            return False
+        except OSError:                          # the pane was closed
+            self.close_split()
+            info("the split pane was closed; everything shows here again")
+            return False
+
+    def split_width(self):
+        """The pane's current width in columns (it can be resized), 0 if unknown."""
+        if not self.split_tty:
+            return 0
+        try:
+            # opened only for the moment: holding it would keep a closed pane on screen
+            fd = os.open(self.split_tty, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+            try:
+                return os.get_terminal_size(fd).columns
+            finally:
+                os.close(fd)
+        except OSError:
+            return 0
+
+    def show_message(self, target, text):
+        """Show an incoming message: here if it belongs to the current chat, else in the pane."""
+        if target == self.target or not self.side(text):
+            print(text)
+
+    def close_split(self):
+        if self.split_fd is not None:
+            os.close(self.split_fd)              # the pane's reader sees the end and exits
+            self.split_fd = self.split_tty = None
+            self.invalidate_ui()
+
+    @staticmethod
+    async def _run_quiet(*cmd):
+        """Run a short command; (succeeded, its output or error text)."""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE)
+        except OSError as e:
+            return False, str(e)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), 5)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return False, "no answer from the terminal"
+        return proc.returncode == 0, (out if proc.returncode == 0 else err).decode("utf-8", "replace").strip()
+
+    async def _open_pane(self, below, cmd):
+        """Open a pane running cmd beside this one, keeping the cursor here; (ok, error)."""
+        if os.environ.get("TMUX"):
+            here = ["-t", os.environ["TMUX_PANE"]] if os.environ.get("TMUX_PANE") else []
+            return await self._run_quiet("tmux", "split-window", "-d", "-v" if below else "-h", *here,
+                                         " ".join(shlex.quote(c) for c in cmd))
+        win = os.environ.get("KITTY_WINDOW_ID")
+        kitty = next((k for k in ("kitten", "kitty") if shutil.which(k)), None)
+        if not win or not kitty:
+            return False, "this needs the kitty terminal or tmux"
+        # kitty places splits only in its "splits" layout
+        ok, err = await self._run_quiet(kitty, "@", "goto-layout", "--match", f"window_id:{win}", "splits")
+        if ok:
+            ok, err = await self._run_quiet(
+                kitty, "@", "launch", "--match", f"window_id:{win}", "--type=window",
+                f"--location={'hsplit' if below else 'vsplit'}", "--keep-focus",
+                "--title=meshchat: everything else", *cmd)
+        if not ok:
+            err += "  (kitty.conf needs: allow_remote_control yes)"
+        return ok, err
+
+    async def cmd_split(self, arg):
+        """/split [right|below|off]: a second pane for everything outside the current chat."""
+        arg = arg.lower()
+        if arg not in ("", "right", "below", "off"):
+            info("usage: /split [right | below | off]")
+            return
+        if self.split_fd is not None:
+            poller = select.poll()
+            poller.register(self.split_fd, 0)
+            if poller.poll(0):                   # its reader is gone: closed by hand
+                self.close_split()
+        if arg == "off":
+            was_open = self.split_fd is not None
+            self.close_split()
+            info("split pane closed; everything shows here again" if was_open else "no split pane is open")
+            return
+        if self.split_fd is not None:
+            info("the split pane is already open (/split off closes it)")
+            return
+        # by default, side by side only if both halves stay readable
+        below = arg == "below" or (not arg and shutil.get_terminal_size().columns < 160)
+        folder = tempfile.mkdtemp(prefix="meshchat-")       # readable only by this user
+        fifo = os.path.join(folder, "pane")
+        try:
+            os.mkfifo(fifo, 0o600)
+            ok, err = await self._open_pane(below, ["sh", "-c", 'stty -echo; tty > "$1.tty"; exec cat "$1"', "sh", fifo])
+            if not ok:
+                info(f"{RED}couldn't open a split pane: {err}")
+                return
+            for _ in range(100):                 # until the pane has opened its end
+                try:
+                    self.split_fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                    break
+                except OSError:
+                    await asyncio.sleep(0.05)
+            if self.split_fd is not None:
+                with open(fifo + ".tty", encoding="utf-8") as f:     # written before cat started
+                    self.split_tty = f.read().strip()
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+        if self.split_fd is None:
+            info(f"{RED}the split pane opened but isn't responding; close it and try again")
+            return
+        self.side(f"{YELLOW}* everything outside the current chat shows here{RESET}")
+        self.invalidate_ui()
+        info("split pane open: this side shows only the current chat (/split off closes it)")
 
     def set_target(self, new_target):
         if self.target is not None and self.target != new_target:
@@ -1809,6 +2033,7 @@ class Chat:
             name = ev.payload.get("channel_name", "")
             if name:
                 self.channels[idx] = name
+                self.channel_keys[idx] = ev.payload.get("channel_secret")
         self.mc.subscribe(EventType.CONTACT_MSG_RECV, self.on_dm)
         self.mc.subscribe(EventType.CHANNEL_MSG_RECV, self.on_channel)
         if hasattr(self.mc, "set_decrypt_channel_logs"):
@@ -1826,22 +2051,28 @@ class Chat:
         # (messages that arrived while no app was connected).
         await self.fetch_stored()
 
+    def link_state(self):
+        """(up now?, changes so far): unequal before and after means the link dropped."""
+        return self.connected and self.mc.is_connected, self.link_changes
+
     async def on_connected(self, _event):
+        self.link_changes += 1
         was_down = not self.connected
         self.connected = True
         self.invalidate_ui()
         if was_down:
-            info(f"{GREEN}Bluetooth reconnected; syncing contacts and stored messages...")
+            info(f"{GREEN}{self.link} reconnected; syncing contacts and stored messages...")
             await self.mc.ensure_contacts(follow=True)
             n = await self.fetch_stored()
             if n:
                 info(f"{n} stored message{'s' if n != 1 else ''} fetched")
 
     async def on_disconnected(self, _event):
+        self.link_changes += 1
         self.connected = False
         self.sessions.clear()
         self.invalidate_ui()
-        info(f"{YELLOW}Bluetooth disconnected; waiting to reconnect...")
+        info(f"{YELLOW}{self.link} disconnected; waiting to reconnect...")
 
     async def fetch_stored(self):
         """Fetch every message waiting on the companion; returns how many there were.
@@ -2045,8 +2276,9 @@ class Chat:
             author = self.contact_name(sig) if sig else "?"
             if sig and author == sig:
                 author = f"[{sig}]"
-            print(f"{DIM}{stamp(m.get('sender_timestamp'))}{RESET} {MAGENTA}[room {name}]{RESET} "
-                  f"{CYAN}{BOLD}{author}{RESET}: {m['text']}")
+            self.show_message(("dm", sender["public_key"]),
+                              f"{DIM}{stamp(m.get('sender_timestamp'))}{RESET} {MAGENTA}[room {name}]{RESET} "
+                              f"{CYAN}{BOLD}{author}{RESET}: {m['text']}")
             self.log("IN", f"room {name}", author, m["text"])
             self.log("STAT", "heard", author, f"room {name} {arrived}")
             self._mark_unread(("dm", sender["public_key"]))
@@ -2057,15 +2289,19 @@ class Chat:
                     self.spawn(self.bot_reply(self.mc.contacts[who], m, in_room=name))
             return
         snr = f" SNR {m['SNR']:.1f}" if "SNR" in m else ""
-        print(f"{DIM}{stamp(m.get('sender_timestamp'))}{RESET} {GREEN}{BOLD}"
-              f"{name}{RESET} {DIM}(DM{self.hops(m)}{snr}){RESET}: {m['text']}")
+        self.show_message(("dm", sender["public_key"]) if sender else None,
+                          f"{DIM}{stamp(m.get('sender_timestamp'))}{RESET} {GREEN}{BOLD}"
+                          f"{name}{RESET} {DIM}(DM{self.hops(m)}{snr}){RESET}: {m['text']}")
         self.log("IN", "DM", f"{name}{self.hops(m)}{snr}", m["text"])
         self.log("STAT", "heard", name, f"DM {arrived}")
         self.notify(name, m["text"])
         if sender:
             self.last_dm_key = sender["public_key"]
             self._mark_unread(("dm", sender["public_key"]))
-            if self.bot_on and sender["public_key"] in self.bot_allow:
+            wanted = self.missed_request(m["text"]) if sender.get("type") == 1 else None
+            if wanted:
+                self.spawn(self.send_missed(sender, wanted, m.get("sender_timestamp")))
+            elif self.bot_on and sender["public_key"] in self.bot_allow:
                 self.spawn(self.bot_reply(sender, m))
 
     async def on_channel(self, event):
@@ -2080,12 +2316,179 @@ class Chat:
         mention = bool(me and me.lower() in body.lower())
         tag = f" {YELLOW}{BOLD}[mention]{RESET}" if mention else ""
         via, heard = self.delivered_by(m)
-        print(f"{DIM}{stamp(m.get('sender_timestamp'))}{RESET} {MAGENTA}[{ch}]{RESET}{tag} "
-              f"{CYAN}{BOLD}{sender}{RESET}{DIM}{self.hops(m)}{via}{RESET}: {body}")
+        self.show_message(("ch", idx),
+                          f"{DIM}{stamp(m.get('sender_timestamp'))}{RESET} {MAGENTA}[{ch}]{RESET}{tag} "
+                          f"{CYAN}{BOLD}{sender}{RESET}{DIM}{self.hops(m)}{via}{RESET}: {body}")
         self.log("IN", f"#{ch.lstrip('#')}", f"{sender}{self.hops(m)}", body)
         self.log("STAT", "heard", sender, f"#{ch.lstrip('#')} {heard or self.path_missing(m)}")
+        self.keep_message(idx, sender, body, m.get("sender_timestamp"))
         self._mark_unread(("ch", idx))
         self.notify(f"{sender} in {ch}", body, "mention" if mention else "channel")
+
+    # ---------- /channels keep: catch-up for people who missed channel messages ----------
+    KEEP_COUNT = 50                  # messages kept per channel
+    MISSED_MAX = 10                  # messages sent per request
+    MISSED_EVERY = 600               # seconds between requests by the same person
+    MISSED_PER_HOUR = 12             # requests answered per hour, everyone together
+
+    def kept_channels(self):
+        return self.settings.get("keep_channels", [])
+
+    def is_open_channel(self, idx):
+        """True for a hashtag channel whose key is made from its name, so that anyone could
+        read it anyway. A "#name" channel can also have a secret key of its own."""
+        name = self.channels.get(idx, "")
+        return name.startswith("#") and \
+            self.channel_keys.get(idx) == hashlib.sha256(name.encode()).digest()[:16]
+
+    def kept_file(self):
+        return os.path.join(os.path.dirname(SETTINGS_FILE), "kept.json")
+
+    def load_kept(self):
+        """{channel: [[time, sender, text], ...]}, oldest first."""
+        if self._kept is None:
+            try:
+                with open(self.kept_file(), encoding="utf-8") as f:
+                    self._kept = json.load(f)
+            except (OSError, ValueError):
+                self._kept = {}
+        return self._kept
+
+    def keep_message(self, idx, sender, text, sent=None):
+        """Remember a message of a kept channel (across restarts)."""
+        channel = self.channels.get(idx, "").lower()
+        if channel not in self.kept_channels() or not self.is_open_channel(idx):
+            return
+        now = time.time()
+        when = sent if sent and now - 7 * 86400 < sent < now + 60 else now    # their clock may be off
+        kept = self.load_kept()
+        kept[channel] = (kept.get(channel, []) + [[int(when), sender, " ".join(text.split())]])[-self.KEEP_COUNT:]
+        self.save_kept()
+
+    def save_kept(self):
+        try:
+            tmp = self.kept_file() + ".tmp"
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+                json.dump(self._kept, f)
+            os.replace(tmp, self.kept_file())
+        except OSError as e:
+            info(f"{YELLOW}couldn't save the kept messages: {e}")
+
+    def missed_request(self, text):
+        """The kept channel a private "missed [channel]" asks for, "?" if it has to be named
+        (or isn't kept), or None if the message is something else ("missed you!")."""
+        words = (text or "").strip().lower().rstrip(" .!?").split()
+        kept = self.kept_channels()
+        if not kept or not words or words[0] != "missed" or len(words) > 2:
+            return None
+        if len(words) == 1:
+            return kept[0] if len(kept) == 1 else "?"
+        name = "#" + words[1].lstrip("#")
+        return name if name in kept else "?" if words[1].startswith("#") else None
+
+    async def send_missed(self, person, channel, sent=None):
+        """Privately send someone the kept messages they haven't been sent yet."""
+        now, key = time.time(), person["public_key"]
+        if sent and 600 < now - sent < 7 * 86400:        # asked long ago (we were offline)
+            return
+        last, warned = self._missed_asked.get(key, (0, False))
+        self._missed_times = [t for t in self._missed_times if now - t < 3600]
+        wait = self.MISSED_EVERY - (now - last)
+        if wait > 0 or len(self._missed_times) >= self.MISSED_PER_HOUR:
+            if not warned:                               # say so once, then stay quiet
+                self._missed_asked[key] = (last if wait > 0 else now, True)
+                await self.send_dm(person, "[bot] missed: please wait "
+                                   f"{max(1, round(wait / 60)) if wait > 0 else 10} min before asking again")
+            return
+        if channel == "?":                               # they may ask again at once, by name
+            if now - self._missed_listed.get(key, 0) < self.MISSED_EVERY:
+                return
+            self._missed_listed[key] = now
+            self._missed_times.append(now)
+            await self.send_dm(person, fit("[bot] send: missed <channel>. Channels: " +
+                                           ", ".join(self.kept_channels())))
+            return
+        self._missed_asked[key] = (now, False)
+        self._missed_times.append(now)
+        async with self._missed_lock:                    # one person at a time
+            kept = list(self.load_kept().get(channel, []))
+            seen = self._missed_seen.setdefault((key, channel), [])
+            seen[:] = [e for e in seen if e in kept]
+            new = [e for e in kept if e not in seen and e[1] != person["adv_name"]]
+            if not new:
+                await self.send_dm(person, f"[bot] {channel}: nothing new")
+                return
+            older = len(new) - self.MISSED_MAX
+            new = new[-self.MISSED_MAX:]
+            head = f"[bot] {channel}, last {len(new)}" + (f" ({older} older not sent)" if older > 0 else "") + ": "
+            sent_count = 0
+            for post, complete in self.missed_posts(head, new):
+                res = await self.send_dm(person, post) or {}
+                if not res.get("delivered"):             # out of reach: don't waste airtime
+                    self._missed_asked[key] = (time.time() - self.MISSED_EVERY + 60, False)   # retry in 1 min
+                    info(f"{YELLOW}{person['adv_name']} didn't confirm; stopped sending missed messages")
+                    return
+                seen += new[sent_count:complete]         # only what they confirmed
+                sent_count = complete
+
+    @staticmethod
+    def missed_posts(head, entries):
+        """The messages packed into as few radio messages as possible, long ones split:
+        [(text, how many of the messages are complete once this one arrives)]."""
+        posts, cur = [], head
+        today = time.strftime("%Y%m%d")
+        for i, (when, sender, text) in enumerate(entries):
+            t = time.localtime(when)
+            piece = time.strftime("%H:%M" if time.strftime("%Y%m%d", t) == today else "%b %d %H:%M", t)
+            piece += f" {sender}: {text}"
+            if cur and cur != head:
+                if len((cur + " | " + piece).encode()) <= MAX_BYTES:
+                    cur += " | " + piece
+                    continue
+                posts.append((cur, i))
+                cur = ""
+            cur += piece
+            while len(cur.encode()) > MAX_BYTES:
+                part = fit(cur)
+                posts.append((part, i))
+                cur = cur[len(part):]
+        return posts + ([(cur, len(entries))] if cur else [])
+
+    def cmd_keep(self, words):
+        """/channels keep [#name [off]]"""
+        kept = self.kept_channels()
+        if not words:
+            info("kept channels: " + (", ".join(kept) or "none") +
+                 '. Anyone can send this companion "missed <channel>" to catch up')
+            return
+        name = "#" + words[0].lstrip("#").lower()
+        if len(words) > 1:
+            if words[1].lower() != "off" or len(words) > 2:
+                info("usage: /channels keep [#name [off]]")
+                return
+            if name not in kept:
+                info(f"{name} isn't kept")
+                return
+            self.settings["keep_channels"] = [k for k in kept if k != name]
+            save_settings(self.settings)
+            self.load_kept().pop(name, None)
+            self.save_kept()
+            info(f"{name} is no longer kept; its stored messages were deleted")
+            return
+        # only hashtag channels: anyone may ask for the messages, so never a private channel's
+        idx = next((i for i, n in self.channels.items() if n.lower() == name), None)
+        if idx is None:
+            info(f"{name} isn't a hashtag channel on this companion (/channels add {name})")
+            return
+        if not self.is_open_channel(idx):
+            info(f"{YELLOW}{name} has a secret key of its own; not keeping it, because anyone could "
+                 "then ask for its messages")
+            return
+        if name not in kept:
+            self.settings["keep_channels"] = kept + [name]
+            save_settings(self.settings)
+        info(f'keeping the last {self.KEEP_COUNT} messages of {name} from now on. Anyone can send this '
+             f'companion a private message "missed {name[1:]}" to catch up')
 
     @staticmethod
     def route(c):
@@ -2105,12 +2508,14 @@ class Chat:
         kind = CONTACT_TYPES.get(c["type"], "?") if c else "?"
         if is_new:
             self.log("ADV", "new node", name, f"{kind}{arrived}")
-            if self.adverts != "off":
-                print(f"{DIM}{stamp()}{RESET} {YELLOW}{BOLD}~ NEW node: {name}{RESET} {DIM}({kind}){RESET}")
+            line = f"{DIM}{stamp()}{RESET} {YELLOW}{BOLD}~ NEW node: {name}{RESET} {DIM}({kind}"
+            if not self.side(f"{line}{arrived}){RESET}") and self.adverts != "off":
+                print(f"{line}){RESET}")
         else:
             self.log("ADV", "advert", name, f"{kind}, saved route {self.route(c)}{arrived}")
-            if self.adverts == "all":
-                print(f"{DIM}{stamp()} ~ advert from {name} ({kind}, {self.route(c)}){RESET}")
+            line = f"{DIM}{stamp()} ~ advert from {name} ({kind}, {self.route(c)}"
+            if not self.side(f"{line}{arrived}){RESET}") and self.adverts == "all":
+                print(f"{line}){RESET}")
 
     async def on_new_contact(self, event):
         # only sent when the companion is set to add contacts manually
@@ -3193,6 +3598,78 @@ class Chat:
         for p in posts:
             await self.send_dm(room, p)
 
+    async def check_mesh(self, targets):
+        """Check each target and keep the result for report_posts() and the bot's "report".
+        False, keeping nothing, if the link to the companion dropped meanwhile: silence then
+        says nothing about the repeaters."""
+        entries, answered, link = [], 0, self.link_state()
+        for c in targets:
+            try:
+                st, err = await self.get_status(c)
+            except Exception:
+                st = None
+            if not link[0] or self.link_state() != link:
+                return False
+            name = c["adv_name"]
+            if not st:
+                entries.append(f"{name} NO ANSWER")
+                continue
+            answered += 1
+            pct = battery_pct(st["bat"])
+            flags = []
+            if pct < 20:
+                flags.append("LOW BATTERY")
+            if st["uptime"] < 3600:
+                flags.append("restarted")
+            if st["noise_floor"] > -95:
+                flags.append("noisy")
+            entries.append(f"{name} {pct}%" + (" " + " ".join(flags) if flags else ""))
+            self.log("STAT", "health", name,
+                     f"bat {st['bat']} mV, up {st['uptime']} s, noise {st['noise_floor']}, "
+                     f"snr {st['last_snr']}, queue {st['tx_queue_len']}")
+        self.last_report = (time.time(), entries, answered)
+        return True
+
+    def report_posts(self, head):
+        """The last check_mesh() result as short messages."""
+        when, entries, answered = self.last_report
+        ok = "all answered" if answered == len(entries) else f"{answered} of {len(entries)} answered"
+        return self.pack_posts(f"{head}{time.strftime('%b %d %H:%M', time.localtime(when))}, {ok}: ", entries)
+
+    BOT_REPORT_FRESH = 30 * 60       # seconds a report is reused instead of checking again
+
+    async def bot_report(self, sender):
+        """Answer "report": battery of every repeater and room, checked at most every 30 min."""
+        key = sender["public_key"]
+        if key in self.report_pending:                   # already preparing theirs
+            return
+        self.report_pending.add(key)
+        asked = time.time()
+
+        def usable():                    # recent, or the check that was running when they asked
+            if not self.last_report:
+                return False
+            when, _, answered = self.last_report
+            return when >= asked or (answered > 0 and asked - when < self.BOT_REPORT_FRESH)
+
+        try:
+            if not usable():
+                targets = self.health_targets(quiet=True)
+                if not targets:
+                    await self.send_dm(sender, "[bot] report: no repeaters to check")
+                    return
+                await self.send_dm(sender, f"[bot] report: checking {len(targets)} nodes, "
+                                           "this can take a few minutes")
+                async with self.report_lock:             # two people asking share one check
+                    if not usable() and not await self.check_mesh(targets):
+                        await self.send_dm(sender, "[bot] report: my radio link dropped during the check; "
+                                                   "please ask again in a few minutes")
+                        return
+            for post in self.report_posts("[bot] "):
+                await self.send_dm(sender, post)
+        finally:
+            self.report_pending.discard(key)
+
     async def cmd_report(self, arg):
         """Check every repeater and room, then post a short mesh health report to a room."""
         room = self.pick_room(arg, "/report [room]")
@@ -3203,32 +3680,14 @@ class Chat:
             info("no repeaters or rooms to check")
             return
         info(f"checking {len(targets)} repeaters and rooms for the report...")
-        entries, answered = [], 0
         try:
-            for c in targets:
-                st, err = await self.get_status(c)
-                name = c["adv_name"]
-                if not st:
-                    entries.append(f"{name} NO ANSWER")
-                    continue
-                answered += 1
-                pct = battery_pct(st["bat"])
-                flags = []
-                if pct < 20:
-                    flags.append("LOW BATTERY")
-                if st["uptime"] < 3600:
-                    flags.append("restarted")
-                if st["noise_floor"] > -95:
-                    flags.append("noisy")
-                entries.append(f"{name} {pct}%" + (" " + " ".join(flags) if flags else ""))
-                self.log("STAT", "health", name,
-                         f"bat {st['bat']} mV, up {st['uptime']} s, noise {st['noise_floor']}, "
-                         f"snr {st['last_snr']}, queue {st['tx_queue_len']}")
+            if not await self.check_mesh(targets):
+                info(f"{YELLOW}lost the link to the companion during the check; nothing posted")
+                return
         except (asyncio.CancelledError, KeyboardInterrupt):
             info("report cancelled; nothing posted")
             return
-        ok = "all answered" if answered == len(targets) else f"{answered} of {len(targets)} answered"
-        posts = self.pack_posts(f"Mesh health {time.strftime('%b %d %H:%M')}, {ok}: ", entries)
+        posts = self.report_posts("Mesh health ")
         await self.post_to_room(room, posts, "report (battery % per node)")
 
     # ---------- battery trend from the log ----------
@@ -4108,6 +4567,8 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         ev = await self.mc.commands.send_chan_msg(idx, text)
         if ev.type == EventType.ERROR:
             info(f"{RED}channel send failed: {ev.payload}")
+        else:
+            self.keep_message(idx, (self.mc.self_info or {}).get("name", "me"), text)
 
     # ---------- commands ----------
     def split_contact_and_rest(self, arg):
@@ -4139,8 +4600,11 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
     async def cmd_channels(self, arg):
         """/channels add #name | remove <name>: join or leave a hashtag channel."""
         words = arg.split()
+        if words and words[0].lower() == "keep":
+            self.cmd_keep(words[1:])
+            return
         if len(words) != 2 or words[0].lower() not in ("add", "join", "remove", "leave"):
-            info("usage: /channels add #name   or   /channels remove <name>")
+            info("usage: /channels add #name, /channels remove <name>, or /channels keep [#name [off]]")
             return
         if words[0].lower() in ("add", "join"):
             name = "#" + words[1].lstrip("#")
@@ -4156,6 +4620,7 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
                 info(f"{RED}the companion refused: {ev.payload}")
                 return
             self.channels[idx] = name
+            self.channel_keys[idx] = hashlib.sha256(name.encode()).digest()[:16]
             info(f"added {name} as channel {idx}. /ch {name} to chat there")
             return
         idx = self.find_channel(words[1])
@@ -4174,6 +4639,9 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             info(f"{RED}the companion refused: {ev.payload}")
             return
         self.channels.pop(idx, None)
+        self.channel_keys.pop(idx, None)
+        if name.lower() in self.kept_channels():
+            self.cmd_keep([name, "off"])
         if self.target == ("ch", idx):
             self.set_target(("ch", 0))
         info(f"removed {name}")
@@ -4346,8 +4814,9 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         return HTML(f"<{color}>{used}/{limit} B</{color}>")
 
     def toolbar_text(self):
-        ble = "<ansigreen>BLE:ok</ansigreen>" if self.connected else "<ansired>BLE:disconnected</ansired>"
-        parts = [ble]
+        link = "BLE" if self.link == "Bluetooth" else self.link
+        parts = [f"<ansigreen>{link}:ok</ansigreen>" if self.connected
+                 else f"<ansired>{link}:disconnected</ansired>"]
         vs = self.voice.state
         if vs == "listening":
             bar = "#" * round(self.voice.level * 10)
@@ -4372,7 +4841,7 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         unread_total = sum(self.unread.values())
         if unread_total:
             parts.append(f"<ansiyellow>unread:{unread_total} (/back)</ansiyellow>")
-        parts.append(f"show adverts:{escape(self.adverts)}")
+        parts.append("split:on" if self.split_fd is not None else f"show adverts:{escape(self.adverts)}")
         return HTML("  |  ".join(parts))
 
     async def handle(self, line):
@@ -4495,6 +4964,8 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
                 await self.cmd_map(arg)
             elif cmd == "/update":
                 await self.cmd_update(arg)
+            elif cmd == "/split":
+                await self.cmd_split(arg)
             elif cmd == "/pubkey":
                 await self.cmd_pubkey(arg)
             elif cmd == "/version":
@@ -4510,7 +4981,7 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             elif cmd in ("/help", "/h", "/?"):
                 print(f"{BOLD}meshchat {VERSION}{RESET}  {DIM}(/update for the newest; "
                       f"github.com/{UPDATE_REPO}){RESET}")
-                print(__doc__.split("Usage:")[1])
+                print("\n".join(help_lines(__doc__.split("Usage:")[1].splitlines())))
             else:
                 info("unknown command or missing argument; /help for help")
             return True
@@ -4815,13 +5286,15 @@ async def scan_for_mac(address, timeout=10):
 
 def other_meshchat_running():
     """True if another meshchat process is running (it may be using the companion's link)."""
-    me = os.getpid()
+    me = {os.getpid()}
+    if FROZEN:                       # the packaged program runs as a child of its own launcher
+        me.add(os.getppid())
     try:
         pids = [int(p) for p in os.listdir("/proc") if p.isdigit()]
     except OSError:
         return False
     for pid in pids:
-        if pid == me:
+        if pid in me:
             continue
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
@@ -4898,10 +5371,72 @@ def parse_args(argv):
     return p.parse_args(argv)
 
 
+# ---------- USB ----------
+def is_usb_address(address):
+    """True for "usb" (find the port) or a serial port path such as /dev/ttyACM0."""
+    return (address or "").lower() == "usb" or (address or "").startswith("/dev/")
+
+
+def usb_ports():
+    """Serial ports of USB devices, by their stable names where the system has them."""
+    import glob
+    return sorted(glob.glob("/dev/serial/by-id/*")) or sorted(
+        glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*"))
+
+
+async def wait_for_usb(address):
+    """The serial port to use, waiting until the companion is plugged in and may be opened.
+    None if it can't be chosen (several devices) or the user gives up (Ctrl+C)."""
+    told = None
+    while True:
+        ports = usb_ports() if address.lower() == "usb" else \
+            [address] if os.path.exists(address) else []
+        if len(ports) > 1:
+            info(f"{RED}several USB serial devices; start meshchat with the companion's port:")
+            for port in ports:
+                print(f"   meshchat {port}")
+            return None
+        if ports and os.access(ports[0], os.R_OK | os.W_OK):
+            return ports[0]
+        why = "no permission to use " + ports[0] + " (run: sudo usermod -aG dialout $USER, then " \
+              "log out and in)" if ports else "no companion found on USB; plug it in"
+        if why != told:
+            told = why
+            info(f"{YELLOW}{why}. Waiting... (Ctrl+C to quit)")
+        try:
+            await asyncio.sleep(3)
+        except asyncio.CancelledError:
+            return None
+
+
+async def connect_usb(port):
+    """Connect over USB. If the link drops, the library retries every second, for good."""
+    try:
+        return await MeshCore.create_serial(port, only_error=True, auto_reconnect=True,
+                                            max_reconnect_attempts=10**9)
+    except Exception as e:
+        info(f"{RED}could not open {port}: {e}")
+        return None
+
+
+def report_usb_loss(mc, chat):
+    """Tell the chat as soon as the USB link drops; while it is retrying, the library
+    itself reports only the reconnection."""
+    manager = mc.connection_manager
+
+    async def lost(reason="unknown"):
+        was_up = manager.is_connected
+        await manager.handle_disconnect(reason)
+        if was_up and not manager.is_connected:
+            await chat.on_disconnected(None)
+
+    manager.connection.set_disconnect_callback(lost)
+
+
 async def main():
     args = parse_args(sys.argv[1:])
     if args.help:
-        print(__doc__)
+        print("\n".join(help_lines(__doc__.splitlines())))
         return
     if args.version:
         print(f"meshchat {VERSION}")
@@ -4922,37 +5457,55 @@ async def main():
         await voice_test(args.voice_test)
         return
 
-    if not await ensure_bluetooth():
-        return
     settings = load_settings()
     address = args.address or settings.get("address") or DEFAULT_ADDRESS
+    usb = is_usb_address(address)
+    if not usb and not await ensure_bluetooth():
+        return
     if not address:
         address = await find_companion()
         if not address:
             return
     log_file = None if args.no_log else (args.log_file or settings.get("log_file") or DEFAULT_LOG_FILE)
 
-    mac = await bt_mac_for(address)
-    if mac is None:                            # never seen by this computer: look for it
-        mac = await scan_for_mac(address)
-    if mac and await bt_is_paired(mac) is False:
-        info(f"{address} isn't paired with this computer yet")
-        if not await pair_companion(mac, args.pin):
-            info(f"{RED}not paired; can't connect. Run meshchat again to retry.")
+    mac = None
+    if usb:
+        if other_meshchat_running():
+            info(f"{RED}another meshchat is already running; quit it first")
             return
-    info(f"connecting to {address} over Bluetooth...")
-    mc = await connect(address)
-    if mc is None:
-        info(f"{RED}could not connect. Is your phone still connected to the companion? "
-             "(Try --scan to list nearby BLE devices.)")
-        return
+        port = await wait_for_usb(address)
+        if not port:
+            return
+        info(f"connecting to {port} over USB...")
+        mc = await connect_usb(port)
+        if mc is None:
+            info(f"{RED}no answer. Does the companion have the USB companion firmware?")
+            return
+    else:
+        mac = await bt_mac_for(address)
+        if mac is None:                            # never seen by this computer: look for it
+            mac = await scan_for_mac(address)
+        if mac and await bt_is_paired(mac) is False:
+            info(f"{address} isn't paired with this computer yet")
+            if not await pair_companion(mac, args.pin):
+                info(f"{RED}not paired; can't connect. Run meshchat again to retry.")
+                return
+        info(f"connecting to {address} over Bluetooth...")
+        mc = await connect(address)
+        if mc is None:
+            info(f"{RED}could not connect. Is your phone still connected to the companion? "
+                 "(Try --scan to list nearby BLE devices.)")
+            return
     chat = None
     try:
-        mac = mac or await bt_mac_for(address)
+        mac = mac or (None if usb else await bt_mac_for(address))
         if not args.address and not settings.get("address"):
             settings["address"] = address          # remember the companion for next time
             save_settings(settings)
         chat = Chat(mc, log_file=log_file)
+        if usb:
+            chat.link = "USB"
+            report_usb_loss(mc, chat)
         await chat.load()
         await chat.sync_clock()
         chat.spawn(chat.check_update())             # once a day: is a newer version published?
