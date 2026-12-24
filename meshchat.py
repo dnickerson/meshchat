@@ -18,6 +18,10 @@ Chatting
                      members who are offline. The password is saved once it works.
   /back              go back to the last person who messaged you, or the previous chat
   /history [n]       recent lines of the current chat from the chat log
+  /split [right | below | off]
+                     open a second pane for everything outside the current chat: other
+                     channels and people, all adverts, paths, battery readings (needs
+                     the kitty terminal with allow_remote_control, or tmux)
   /refresh  (/r)     collect messages waiting on the companion
   /retries [d] [f]   delivery attempts for private messages: d along the saved route,
                      then f by flood (default 4 3; saved)
@@ -138,9 +142,12 @@ import json
 import math
 import os
 import random
+import select
+import shlex
 import shutil
 import re
 import sys
+import tempfile
 import time
 
 from meshcore import MeshCore, EventType
@@ -150,6 +157,7 @@ from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.formatted_text import HTML
 from prompt_toolkit.history import FileHistory
 from prompt_toolkit.patch_stdout import patch_stdout
+from prompt_toolkit.utils import get_cwidth
 
 DEFAULT_ADDRESS = ""   # built-in companion address (empty: use the saved or scanned one)
 MAX_BYTES = 150                         # MeshCore text messages are limited to about this
@@ -187,7 +195,7 @@ TRACE_DEFAULT_TIMEOUT = 7.5
 TRACE_PROBE_GAP = 0.25
 
 COMMANDS = ["/to", "/ch", "/back", "/contacts", "/channels", "/flood", "/retries",
-            "/refresh", "/history", "/showadverts", "/heard", "/info", "/analyze",
+            "/refresh", "/history", "/split", "/showadverts", "/heard", "/info", "/analyze",
             "/trace", "/bestpath", "/path",
             "/add", "/remove", "/bat", "/health", "/admin", "/room", "/done",
             "/manage", "/ping", "/telemetry", "/location", "/neighbors", "/gps", "/discover",
@@ -218,17 +226,76 @@ def clean_text(s):
     return _CONTROL.sub("", s) if isinstance(s, str) else s
 
 
-def print(*args, **kwargs):
-    """print() that keeps meshchat's own colours but drops any other control sequence, so
-    names and messages from the mesh can't move the cursor, retitle the window, etc."""
+def clean_screen(s):
+    """Keep meshchat's own colours but drop any other control sequence, so names and
+    messages from the mesh can't move the cursor, retitle the window, etc."""
+    parts, codes = _SGR.split(s), _SGR.findall(s)
+    return "".join(clean_text(p) + (codes[i] if i < len(codes) else "") for i, p in enumerate(parts))
+
+
+_WRAP_UNIT = re.compile(r"(?:\x1b\[[0-9;]*m|[^\s,])*(?:,|\s+|$)")   # may break after a space or comma
+
+
+def wrap_screen(s, width):
+    """Wrap text at spaces and commas (paths have no spaces), ignoring colour codes and
+    counting emoji as two columns. Continuation lines are indented: under the text after a
+    time, or under the second column of a "name    description" line. A word longer than a line (a key, a link)
+    is left for the terminal to wrap, so that it still copies in one piece."""
+    if width < 10:
+        return s
+    cols = lambda t: sum(max(0, get_cwidth(ch)) for ch in _SGR.sub("", t))
     out = []
-    for a in args:
-        if isinstance(a, str):
-            parts = _SGR.split(a)
-            codes = _SGR.findall(a)
-            a = "".join(clean_text(p) + (codes[i] if i < len(codes) else "") for i, p in enumerate(parts))
-        out.append(a)
-    builtins.print(*out, **kwargs)
+    for line in s.expandtabs(4).split("\n"):
+        if cols(line) <= width:
+            out.append(line)
+            continue
+        plain = _SGR.sub("", line)
+        lead = len(plain) - len(plain.lstrip())
+        column = re.match(r"\s*\S+(?: \S+)*\s{2,}(?=\S)", plain)
+        if re.match(r"\d\d:\d\d ", plain):
+            indent = 6
+        elif column and cols(column.group()) <= width // 2:
+            indent = cols(column.group())
+        else:
+            indent = min(lead if lead > 10 else lead + 2, width // 2)
+        cur, used, empty = "", 0, True               # empty: no word on this line yet
+        for unit in _WRAP_UNIT.findall(line):
+            core = unit.rstrip()
+            n = cols(core)
+            if n and not empty and used + n > width:
+                out.append(cur.rstrip())
+                cur, used, empty = " " * indent, indent, True
+            if used + cols(unit) > width:            # its trailing spaces don't fit
+                unit = core
+            cur, used = cur + unit, used + cols(unit)
+            if used > width:                         # where the terminal's own wrapping ends
+                used = (used - 1) % width + 1
+            empty = empty and not n
+        out.append(cur)
+    return "\n".join(out)
+
+
+def help_lines(lines):
+    """Help lines as written, or in a narrow window with each description joined into one
+    line, so that it wraps to the window instead of breaking twice."""
+    if shutil.get_terminal_size().columns >= 90:
+        return list(lines)
+    out = []
+    for line in lines:
+        described = out and re.match(r" {15,}\S|\s+\S+(?: \S+)*\s{2,}\S", out[-1])
+        if re.match(r" {15,}\S", line) and described:
+            out[-1] += " " + line.strip()
+        else:
+            out.append(line)
+    return out
+
+
+def print(*args, **kwargs):
+    """print() with every text argument passed through clean_screen, wrapped to the window."""
+    args = [clean_screen(a) if isinstance(a, str) else a for a in args]
+    if len(args) == 1 and isinstance(args[0], str) and sys.__stdout__ and sys.__stdout__.isatty():
+        args[0] = wrap_screen(args[0], shutil.get_terminal_size().columns)
+    builtins.print(*args, **kwargs)
 
 
 def log(direction, chat, who, text, log_file=DEFAULT_LOG_FILE):
@@ -694,6 +761,8 @@ class Chat:
         self._auto_done = set()   # automatic battery checks already run ("YYYY-MM-DD label")
         self._admin_waiters = {}  # public_key -> list[asyncio.Future]
         self._cli_capture = {}    # public_key -> list[Future]: replies read by code, not shown
+        self.split_fd = None      # pipe to the /split pane while it is open
+        self.split_tty = None     # that pane's terminal device, to ask its width
         self._rx_packets = {}     # pkt_hash -> first copy heard of recent adverts and DMs
 
     # ---------- state & helpers ----------
@@ -1564,7 +1633,7 @@ class Chat:
             if sec != shown:
                 print(f"{BOLD}{sec}{RESET}" if sec else "")
                 shown = sec
-            for line in ls:
+            for line in help_lines(ls):
                 print(pat.sub(lambda m: f"{YELLOW}{m.group(0)}{RESET}", line))
         n = len(hits)
         print(f"{DIM}{n} match{'es' if n != 1 else ''}; /help for everything{RESET}")
@@ -1701,6 +1770,133 @@ class Chat:
 
     def log(self, direction, chat, who, text):
         log(direction, chat, who, text, log_file=self.log_file)
+        if direction == "STAT" and chat in ("heard", "bat", "health"):
+            self.side(f"{DIM}{stamp()}   {chat} {who}: {text}{RESET}")
+
+    # ---------- /split ----------
+    def side(self, text):
+        """Write a line to the /split pane; False if there is none (then show it here)."""
+        if self.split_fd is None:
+            return False
+        data = (wrap_screen(clean_screen(text), self.split_width()) + "\n").encode("utf-8", "replace")
+        try:
+            return os.write(self.split_fd, data) == len(data)
+        except BlockingIOError:                  # pane not reading (e.g. paused with Ctrl+S)
+            return False
+        except OSError:                          # the pane was closed
+            self.close_split()
+            info("the split pane was closed; everything shows here again")
+            return False
+
+    def split_width(self):
+        """The pane's current width in columns (it can be resized), 0 if unknown."""
+        if not self.split_tty:
+            return 0
+        try:
+            # opened only for the moment: holding it would keep a closed pane on screen
+            fd = os.open(self.split_tty, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+            try:
+                return os.get_terminal_size(fd).columns
+            finally:
+                os.close(fd)
+        except OSError:
+            return 0
+
+    def show_message(self, target, text):
+        """Show an incoming message: here if it belongs to the current chat, else in the pane."""
+        if target == self.target or not self.side(text):
+            print(text)
+
+    def close_split(self):
+        if self.split_fd is not None:
+            os.close(self.split_fd)              # the pane's reader sees the end and exits
+            self.split_fd = self.split_tty = None
+            self.invalidate_ui()
+
+    @staticmethod
+    async def _run_quiet(*cmd):
+        """Run a short command; (succeeded, its output or error text)."""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE)
+        except OSError as e:
+            return False, str(e)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), 5)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return False, "no answer from the terminal"
+        return proc.returncode == 0, (out if proc.returncode == 0 else err).decode("utf-8", "replace").strip()
+
+    async def _open_pane(self, below, cmd):
+        """Open a pane running cmd beside this one, keeping the cursor here; (ok, error)."""
+        if os.environ.get("TMUX"):
+            here = ["-t", os.environ["TMUX_PANE"]] if os.environ.get("TMUX_PANE") else []
+            return await self._run_quiet("tmux", "split-window", "-d", "-v" if below else "-h", *here,
+                                         " ".join(shlex.quote(c) for c in cmd))
+        win = os.environ.get("KITTY_WINDOW_ID")
+        kitty = next((k for k in ("kitten", "kitty") if shutil.which(k)), None)
+        if not win or not kitty:
+            return False, "this needs the kitty terminal or tmux"
+        # kitty places splits only in its "splits" layout
+        ok, err = await self._run_quiet(kitty, "@", "goto-layout", "--match", f"window_id:{win}", "splits")
+        if ok:
+            ok, err = await self._run_quiet(
+                kitty, "@", "launch", "--match", f"window_id:{win}", "--type=window",
+                f"--location={'hsplit' if below else 'vsplit'}", "--keep-focus",
+                "--title=meshchat: everything else", *cmd)
+        if not ok:
+            err += "  (kitty.conf needs: allow_remote_control yes)"
+        return ok, err
+
+    async def cmd_split(self, arg):
+        """/split [right|below|off]: a second pane for everything outside the current chat."""
+        arg = arg.lower()
+        if arg not in ("", "right", "below", "off"):
+            info("usage: /split [right | below | off]")
+            return
+        if self.split_fd is not None:
+            poller = select.poll()
+            poller.register(self.split_fd, 0)
+            if poller.poll(0):                   # its reader is gone: closed by hand
+                self.close_split()
+        if arg == "off":
+            was_open = self.split_fd is not None
+            self.close_split()
+            info("split pane closed; everything shows here again" if was_open else "no split pane is open")
+            return
+        if self.split_fd is not None:
+            info("the split pane is already open (/split off closes it)")
+            return
+        # by default, side by side only if both halves stay readable
+        below = arg == "below" or (not arg and shutil.get_terminal_size().columns < 160)
+        folder = tempfile.mkdtemp(prefix="meshchat-")       # readable only by this user
+        fifo = os.path.join(folder, "pane")
+        try:
+            os.mkfifo(fifo, 0o600)
+            ok, err = await self._open_pane(below, ["sh", "-c", 'stty -echo; tty > "$1.tty"; exec cat "$1"', "sh", fifo])
+            if not ok:
+                info(f"{RED}couldn't open a split pane: {err}")
+                return
+            for _ in range(100):                 # until the pane has opened its end
+                try:
+                    self.split_fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                    break
+                except OSError:
+                    await asyncio.sleep(0.05)
+            if self.split_fd is not None:
+                with open(fifo + ".tty", encoding="utf-8") as f:     # written before cat started
+                    self.split_tty = f.read().strip()
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+        if self.split_fd is None:
+            info(f"{RED}the split pane opened but isn't responding; close it and try again")
+            return
+        self.side(f"{YELLOW}* everything outside the current chat shows here{RESET}")
+        self.invalidate_ui()
+        info("split pane open: this side shows only the current chat (/split off closes it)")
 
     def set_target(self, new_target):
         if self.target is not None and self.target != new_target:
@@ -2045,8 +2241,9 @@ class Chat:
             author = self.contact_name(sig) if sig else "?"
             if sig and author == sig:
                 author = f"[{sig}]"
-            print(f"{DIM}{stamp(m.get('sender_timestamp'))}{RESET} {MAGENTA}[room {name}]{RESET} "
-                  f"{CYAN}{BOLD}{author}{RESET}: {m['text']}")
+            self.show_message(("dm", sender["public_key"]),
+                              f"{DIM}{stamp(m.get('sender_timestamp'))}{RESET} {MAGENTA}[room {name}]{RESET} "
+                              f"{CYAN}{BOLD}{author}{RESET}: {m['text']}")
             self.log("IN", f"room {name}", author, m["text"])
             self.log("STAT", "heard", author, f"room {name} {arrived}")
             self._mark_unread(("dm", sender["public_key"]))
@@ -2057,8 +2254,9 @@ class Chat:
                     self.spawn(self.bot_reply(self.mc.contacts[who], m, in_room=name))
             return
         snr = f" SNR {m['SNR']:.1f}" if "SNR" in m else ""
-        print(f"{DIM}{stamp(m.get('sender_timestamp'))}{RESET} {GREEN}{BOLD}"
-              f"{name}{RESET} {DIM}(DM{self.hops(m)}{snr}){RESET}: {m['text']}")
+        self.show_message(("dm", sender["public_key"]) if sender else None,
+                          f"{DIM}{stamp(m.get('sender_timestamp'))}{RESET} {GREEN}{BOLD}"
+                          f"{name}{RESET} {DIM}(DM{self.hops(m)}{snr}){RESET}: {m['text']}")
         self.log("IN", "DM", f"{name}{self.hops(m)}{snr}", m["text"])
         self.log("STAT", "heard", name, f"DM {arrived}")
         self.notify(name, m["text"])
@@ -2080,8 +2278,9 @@ class Chat:
         mention = bool(me and me.lower() in body.lower())
         tag = f" {YELLOW}{BOLD}[mention]{RESET}" if mention else ""
         via, heard = self.delivered_by(m)
-        print(f"{DIM}{stamp(m.get('sender_timestamp'))}{RESET} {MAGENTA}[{ch}]{RESET}{tag} "
-              f"{CYAN}{BOLD}{sender}{RESET}{DIM}{self.hops(m)}{via}{RESET}: {body}")
+        self.show_message(("ch", idx),
+                          f"{DIM}{stamp(m.get('sender_timestamp'))}{RESET} {MAGENTA}[{ch}]{RESET}{tag} "
+                          f"{CYAN}{BOLD}{sender}{RESET}{DIM}{self.hops(m)}{via}{RESET}: {body}")
         self.log("IN", f"#{ch.lstrip('#')}", f"{sender}{self.hops(m)}", body)
         self.log("STAT", "heard", sender, f"#{ch.lstrip('#')} {heard or self.path_missing(m)}")
         self._mark_unread(("ch", idx))
@@ -2105,12 +2304,14 @@ class Chat:
         kind = CONTACT_TYPES.get(c["type"], "?") if c else "?"
         if is_new:
             self.log("ADV", "new node", name, f"{kind}{arrived}")
-            if self.adverts != "off":
-                print(f"{DIM}{stamp()}{RESET} {YELLOW}{BOLD}~ NEW node: {name}{RESET} {DIM}({kind}){RESET}")
+            line = f"{DIM}{stamp()}{RESET} {YELLOW}{BOLD}~ NEW node: {name}{RESET} {DIM}({kind}"
+            if not self.side(f"{line}{arrived}){RESET}") and self.adverts != "off":
+                print(f"{line}){RESET}")
         else:
             self.log("ADV", "advert", name, f"{kind}, saved route {self.route(c)}{arrived}")
-            if self.adverts == "all":
-                print(f"{DIM}{stamp()} ~ advert from {name} ({kind}, {self.route(c)}){RESET}")
+            line = f"{DIM}{stamp()} ~ advert from {name} ({kind}, {self.route(c)}"
+            if not self.side(f"{line}{arrived}){RESET}") and self.adverts == "all":
+                print(f"{line}){RESET}")
 
     async def on_new_contact(self, event):
         # only sent when the companion is set to add contacts manually
@@ -4372,7 +4573,7 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         unread_total = sum(self.unread.values())
         if unread_total:
             parts.append(f"<ansiyellow>unread:{unread_total} (/back)</ansiyellow>")
-        parts.append(f"show adverts:{escape(self.adverts)}")
+        parts.append("split:on" if self.split_fd is not None else f"show adverts:{escape(self.adverts)}")
         return HTML("  |  ".join(parts))
 
     async def handle(self, line):
@@ -4495,6 +4696,8 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
                 await self.cmd_map(arg)
             elif cmd == "/update":
                 await self.cmd_update(arg)
+            elif cmd == "/split":
+                await self.cmd_split(arg)
             elif cmd == "/pubkey":
                 await self.cmd_pubkey(arg)
             elif cmd == "/version":
@@ -4510,7 +4713,7 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             elif cmd in ("/help", "/h", "/?"):
                 print(f"{BOLD}meshchat {VERSION}{RESET}  {DIM}(/update for the newest; "
                       f"github.com/{UPDATE_REPO}){RESET}")
-                print(__doc__.split("Usage:")[1])
+                print("\n".join(help_lines(__doc__.split("Usage:")[1].splitlines())))
             else:
                 info("unknown command or missing argument; /help for help")
             return True
@@ -4901,7 +5104,7 @@ def parse_args(argv):
 async def main():
     args = parse_args(sys.argv[1:])
     if args.help:
-        print(__doc__)
+        print("\n".join(help_lines(__doc__.splitlines())))
         return
     if args.version:
         print(f"meshchat {VERSION}")
