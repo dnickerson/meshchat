@@ -146,6 +146,7 @@ import asyncio
 import csv
 import builtins
 from html import escape
+import hashlib
 import json
 import math
 import os
@@ -273,9 +274,12 @@ def wrap_screen(s, width):
             if n and not empty and used + n > width:
                 out.append(cur.rstrip())
                 cur, used, empty = " " * indent, indent, True
-            if used + cols(unit) > width:            # its trailing spaces don't fit
+            dropped = used + cols(unit) > width and unit != core
+            if dropped:                              # its trailing spaces don't fit
                 unit = core
             cur, used = cur + unit, used + cols(unit)
+            if dropped and not (empty and not n):    # so the next word must not follow it here
+                used = max(used, width)
             if used > width:                         # where the terminal's own wrapping ends
                 used = (used - 1) % width + 1
             empty = empty and not n
@@ -740,6 +744,7 @@ class Chat:
         self.log_file = log_file
         self.link = "Bluetooth"   # or "USB"
         self.channels = {}      # idx -> name
+        self.channel_keys = {}  # idx -> secret key (16 bytes)
         self.target = None      # ("dm", public_key) or ("ch", idx)
         self.prev_target = None
         self.last_dm_key = None
@@ -756,10 +761,13 @@ class Chat:
         self.bot_on = self.settings.get("bot_on", False)          # walk-test auto-replies
         self.bot_allow = set(self.settings.get("bot_allow", []))  # public keys it answers
         self.bot_tests = []                                       # this session's results
+        self.link_changes = 0     # times the link to the companion dropped or came back
+        self.report_pending = set()   # keys of people whose "report" is being prepared
         self.last_report = None   # (time, entries, how many answered) of the last mesh check
         self.report_lock = asyncio.Lock()
         self._kept = None         # messages of /channels keep, loaded when first needed
         self._missed_asked = {}   # key -> (time of last "missed" request, already told to wait)
+        self._missed_listed = {}  # key -> time they were last sent the list of channels
         self._missed_times = []   # times of answered "missed" requests, for the hourly limit
         self._missed_seen = {}    # (key, channel) -> messages already sent to that person
         self._missed_lock = asyncio.Lock()
@@ -2025,6 +2033,7 @@ class Chat:
             name = ev.payload.get("channel_name", "")
             if name:
                 self.channels[idx] = name
+                self.channel_keys[idx] = ev.payload.get("channel_secret")
         self.mc.subscribe(EventType.CONTACT_MSG_RECV, self.on_dm)
         self.mc.subscribe(EventType.CHANNEL_MSG_RECV, self.on_channel)
         if hasattr(self.mc, "set_decrypt_channel_logs"):
@@ -2042,7 +2051,12 @@ class Chat:
         # (messages that arrived while no app was connected).
         await self.fetch_stored()
 
+    def link_state(self):
+        """(up now?, changes so far): unequal before and after means the link dropped."""
+        return self.connected and self.mc.is_connected, self.link_changes
+
     async def on_connected(self, _event):
+        self.link_changes += 1
         was_down = not self.connected
         self.connected = True
         self.invalidate_ui()
@@ -2054,6 +2068,7 @@ class Chat:
                 info(f"{n} stored message{'s' if n != 1 else ''} fetched")
 
     async def on_disconnected(self, _event):
+        self.link_changes += 1
         self.connected = False
         self.sessions.clear()
         self.invalidate_ui()
@@ -2306,7 +2321,7 @@ class Chat:
                           f"{CYAN}{BOLD}{sender}{RESET}{DIM}{self.hops(m)}{via}{RESET}: {body}")
         self.log("IN", f"#{ch.lstrip('#')}", f"{sender}{self.hops(m)}", body)
         self.log("STAT", "heard", sender, f"#{ch.lstrip('#')} {heard or self.path_missing(m)}")
-        self.keep_message(ch, sender, body, m.get("sender_timestamp"))
+        self.keep_message(idx, sender, body, m.get("sender_timestamp"))
         self._mark_unread(("ch", idx))
         self.notify(f"{sender} in {ch}", body, "mention" if mention else "channel")
 
@@ -2318,6 +2333,13 @@ class Chat:
 
     def kept_channels(self):
         return self.settings.get("keep_channels", [])
+
+    def is_open_channel(self, idx):
+        """True for a hashtag channel whose key is made from its name, so that anyone could
+        read it anyway. A "#name" channel can also have a secret key of its own."""
+        name = self.channels.get(idx, "")
+        return name.startswith("#") and \
+            self.channel_keys.get(idx) == hashlib.sha256(name.encode()).digest()[:16]
 
     def kept_file(self):
         return os.path.join(os.path.dirname(SETTINGS_FILE), "kept.json")
@@ -2332,10 +2354,10 @@ class Chat:
                 self._kept = {}
         return self._kept
 
-    def keep_message(self, channel, sender, text, sent=None):
+    def keep_message(self, idx, sender, text, sent=None):
         """Remember a message of a kept channel (across restarts)."""
-        channel = channel.lower()
-        if channel not in self.kept_channels():
+        channel = self.channels.get(idx, "").lower()
+        if channel not in self.kept_channels() or not self.is_open_channel(idx):
             return
         now = time.time()
         when = sent if sent and now - 7 * 86400 < sent < now + 60 else now    # their clock may be off
@@ -2378,35 +2400,44 @@ class Chat:
                 await self.send_dm(person, "[bot] missed: please wait "
                                    f"{max(1, round(wait / 60)) if wait > 0 else 10} min before asking again")
             return
-        if channel == "?":
-            self._missed_asked[key] = (now - self.MISSED_EVERY + 5, False)      # may ask again at once
+        if channel == "?":                               # they may ask again at once, by name
+            if now - self._missed_listed.get(key, 0) < self.MISSED_EVERY:
+                return
+            self._missed_listed[key] = now
+            self._missed_times.append(now)
             await self.send_dm(person, fit("[bot] send: missed <channel>. Channels: " +
                                            ", ".join(self.kept_channels())))
             return
         self._missed_asked[key] = (now, False)
         self._missed_times.append(now)
         async with self._missed_lock:                    # one person at a time
+            kept = list(self.load_kept().get(channel, []))
             seen = self._missed_seen.setdefault((key, channel), [])
-            new = [e for e in self.load_kept().get(channel, []) if e not in seen and e[1] != person["adv_name"]]
+            seen[:] = [e for e in seen if e in kept]
+            new = [e for e in kept if e not in seen and e[1] != person["adv_name"]]
             if not new:
                 await self.send_dm(person, f"[bot] {channel}: nothing new")
                 return
             older = len(new) - self.MISSED_MAX
             new = new[-self.MISSED_MAX:]
             head = f"[bot] {channel}, last {len(new)}" + (f" ({older} older not sent)" if older > 0 else "") + ": "
-            for post in self.missed_posts(head, new):
+            sent_count = 0
+            for post, complete in self.missed_posts(head, new):
                 res = await self.send_dm(person, post) or {}
                 if not res.get("delivered"):             # out of reach: don't waste airtime
+                    self._missed_asked[key] = (time.time() - self.MISSED_EVERY + 60, False)   # retry in 1 min
                     info(f"{YELLOW}{person['adv_name']} didn't confirm; stopped sending missed messages")
                     return
-            seen[:] = self.load_kept().get(channel, [])[-self.KEEP_COUNT:] if older <= 0 else seen + new
+                seen += new[sent_count:complete]         # only what they confirmed
+                sent_count = complete
 
     @staticmethod
     def missed_posts(head, entries):
-        """The messages packed into as few radio messages as possible, long ones split."""
+        """The messages packed into as few radio messages as possible, long ones split:
+        [(text, how many of the messages are complete once this one arrives)]."""
         posts, cur = [], head
         today = time.strftime("%Y%m%d")
-        for when, sender, text in entries:
+        for i, (when, sender, text) in enumerate(entries):
             t = time.localtime(when)
             piece = time.strftime("%H:%M" if time.strftime("%Y%m%d", t) == today else "%b %d %H:%M", t)
             piece += f" {sender}: {text}"
@@ -2414,14 +2445,14 @@ class Chat:
                 if len((cur + " | " + piece).encode()) <= MAX_BYTES:
                     cur += " | " + piece
                     continue
-                posts.append(cur)
+                posts.append((cur, i))
                 cur = ""
             cur += piece
             while len(cur.encode()) > MAX_BYTES:
                 part = fit(cur)
-                posts.append(part)
+                posts.append((part, i))
                 cur = cur[len(part):]
-        return posts + ([cur] if cur else [])
+        return posts + ([(cur, len(entries))] if cur else [])
 
     def cmd_keep(self, words):
         """/channels keep [#name [off]]"""
@@ -2445,8 +2476,13 @@ class Chat:
             info(f"{name} is no longer kept; its stored messages were deleted")
             return
         # only hashtag channels: anyone may ask for the messages, so never a private channel's
-        if not any(n.lower() == name for n in self.channels.values()):
+        idx = next((i for i, n in self.channels.items() if n.lower() == name), None)
+        if idx is None:
             info(f"{name} isn't a hashtag channel on this companion (/channels add {name})")
+            return
+        if not self.is_open_channel(idx):
+            info(f"{YELLOW}{name} has a secret key of its own; not keeping it, because anyone could "
+                 "then ask for its messages")
             return
         if name not in kept:
             self.settings["keep_channels"] = kept + [name]
@@ -3563,10 +3599,17 @@ class Chat:
             await self.send_dm(room, p)
 
     async def check_mesh(self, targets):
-        """Check each target and keep the result for report_posts() and the bot's "report"."""
-        entries, answered = [], 0
+        """Check each target and keep the result for report_posts() and the bot's "report".
+        False, keeping nothing, if the link to the companion dropped meanwhile: silence then
+        says nothing about the repeaters."""
+        entries, answered, link = [], 0, self.link_state()
         for c in targets:
-            st, err = await self.get_status(c)
+            try:
+                st, err = await self.get_status(c)
+            except Exception:
+                st = None
+            if not link[0] or self.link_state() != link:
+                return False
             name = c["adv_name"]
             if not st:
                 entries.append(f"{name} NO ANSWER")
@@ -3585,6 +3628,7 @@ class Chat:
                      f"bat {st['bat']} mV, up {st['uptime']} s, noise {st['noise_floor']}, "
                      f"snr {st['last_snr']}, queue {st['tx_queue_len']}")
         self.last_report = (time.time(), entries, answered)
+        return True
 
     def report_posts(self, head):
         """The last check_mesh() result as short messages."""
@@ -3596,19 +3640,35 @@ class Chat:
 
     async def bot_report(self, sender):
         """Answer "report": battery of every repeater and room, checked at most every 30 min."""
-        def fresh():
-            return self.last_report and time.time() - self.last_report[0] < self.BOT_REPORT_FRESH
-        if not fresh():
-            targets = self.health_targets(quiet=True)
-            if not targets:
-                await self.send_dm(sender, "[bot] report: no repeaters to check")
-                return
-            await self.send_dm(sender, f"[bot] report: checking {len(targets)} nodes, this can take a few minutes")
-            async with self.report_lock:                 # two people asking share one check
-                if not fresh():
-                    await self.check_mesh(targets)
-        for post in self.report_posts("[bot] "):
-            await self.send_dm(sender, post)
+        key = sender["public_key"]
+        if key in self.report_pending:                   # already preparing theirs
+            return
+        self.report_pending.add(key)
+        asked = time.time()
+
+        def usable():                    # recent, or the check that was running when they asked
+            if not self.last_report:
+                return False
+            when, _, answered = self.last_report
+            return when >= asked or (answered > 0 and asked - when < self.BOT_REPORT_FRESH)
+
+        try:
+            if not usable():
+                targets = self.health_targets(quiet=True)
+                if not targets:
+                    await self.send_dm(sender, "[bot] report: no repeaters to check")
+                    return
+                await self.send_dm(sender, f"[bot] report: checking {len(targets)} nodes, "
+                                           "this can take a few minutes")
+                async with self.report_lock:             # two people asking share one check
+                    if not usable() and not await self.check_mesh(targets):
+                        await self.send_dm(sender, "[bot] report: my radio link dropped during the check; "
+                                                   "please ask again in a few minutes")
+                        return
+            for post in self.report_posts("[bot] "):
+                await self.send_dm(sender, post)
+        finally:
+            self.report_pending.discard(key)
 
     async def cmd_report(self, arg):
         """Check every repeater and room, then post a short mesh health report to a room."""
@@ -3621,7 +3681,9 @@ class Chat:
             return
         info(f"checking {len(targets)} repeaters and rooms for the report...")
         try:
-            await self.check_mesh(targets)
+            if not await self.check_mesh(targets):
+                info(f"{YELLOW}lost the link to the companion during the check; nothing posted")
+                return
         except (asyncio.CancelledError, KeyboardInterrupt):
             info("report cancelled; nothing posted")
             return
@@ -4506,7 +4568,7 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         if ev.type == EventType.ERROR:
             info(f"{RED}channel send failed: {ev.payload}")
         else:
-            self.keep_message(self.channels[idx], (self.mc.self_info or {}).get("name", "me"), text)
+            self.keep_message(idx, (self.mc.self_info or {}).get("name", "me"), text)
 
     # ---------- commands ----------
     def split_contact_and_rest(self, arg):
@@ -4558,6 +4620,7 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
                 info(f"{RED}the companion refused: {ev.payload}")
                 return
             self.channels[idx] = name
+            self.channel_keys[idx] = hashlib.sha256(name.encode()).digest()[:16]
             info(f"added {name} as channel {idx}. /ch {name} to chat there")
             return
         idx = self.find_channel(words[1])
@@ -4576,6 +4639,7 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             info(f"{RED}the companion refused: {ev.payload}")
             return
         self.channels.pop(idx, None)
+        self.channel_keys.pop(idx, None)
         if name.lower() in self.kept_channels():
             self.cmd_keep([name, "off"])
         if self.target == ("ch", idx):
@@ -5222,13 +5286,15 @@ async def scan_for_mac(address, timeout=10):
 
 def other_meshchat_running():
     """True if another meshchat process is running (it may be using the companion's link)."""
-    me = os.getpid()
+    me = {os.getpid()}
+    if FROZEN:                       # the packaged program runs as a child of its own launcher
+        me.add(os.getppid())
     try:
         pids = [int(p) for p in os.listdir("/proc") if p.isdigit()]
     except OSError:
         return False
     for pid in pids:
-        if pid == me:
+        if pid in me:
             continue
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
