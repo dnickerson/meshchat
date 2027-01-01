@@ -71,15 +71,12 @@ class Messages:
         if not path:
             return self.rows
         try:
-            if self.inode is None:                       # first time: the rotated files too
-                with meshchat.open_log(path) as f:
+            st = os.stat(path)
+            if st.st_ino != self.inode or st.st_size < self.at:
+                with meshchat.open_log(path) as f:       # first time, or rotated: the old files too
                     text = f.read()
-                st = os.stat(path)
-                self.inode, self.at = st.st_ino, st.st_size
+                self.rows, self.inode, self.at = [], st.st_ino, st.st_size
             else:
-                st = os.stat(path)
-                if st.st_ino != self.inode or st.st_size < self.at:      # rotated
-                    self.inode, self.at = st.st_ino, 0
                 with open(path, "rb") as f:
                     f.seek(self.at)
                     data = f.read()
@@ -115,7 +112,8 @@ class WebPage:
             d = await tailscale("whois", "--json", f"{ip}:1")
             ok = bool(self.owner) and ((d or {}).get("UserProfile") or {}).get("LoginName") == self.owner \
                 and not ((d or {}).get("Node") or {}).get("Tags")
-            self.known[ip] = (ok, time.time())
+            if d is not None:                            # no answer isn't a no: ask again next time
+                self.known[ip] = (ok, time.time())
         return ok
 
     # ---------- requests ----------
@@ -258,7 +256,7 @@ class WebPage:
             except OSError:
                 return 0
         before = drawn()
-        await self.chat.cmd_map("" if route is None else f"route {route}".strip())
+        await self.chat.cmd_map("" if route is None else f"route {route}".strip(), show=False)
         if drawn() == before:
             raise Refused("404 Not Found", "no route to draw: no known path, or too few shared positions")
         return {"ok": True}

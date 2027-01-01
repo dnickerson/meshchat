@@ -194,6 +194,7 @@ import shutil
 import re
 import sys
 import tempfile
+import threading
 import time
 
 from meshcore import MeshCore, EventType
@@ -1034,6 +1035,8 @@ class Observer:
                 link["task"] = self.chat.spawn(self.run(name, link))
 
     def stop(self, name=None):
+        """Disconnect. Returns the threads that finish it: an unreachable network can take a while."""
+        ending = []
         for n in [name] if name else list(self.links):
             link = self.links.pop(n, None)
             if not link:
@@ -1045,7 +1048,10 @@ class Observer:
                     client.publish(self.topic("status"), self.status_text("offline"),
                                    retain=self.network(n).get("retain", True) if self.network(n) else True)
                 client.disconnect()
-                client.loop_stop()
+                t = threading.Thread(target=client.loop_stop, daemon=True)
+                t.start()
+                ending.append(t)
+        return ending
 
     async def token(self, net, host):
         """(login token, when it expires), signed inside the companion."""
@@ -2269,7 +2275,9 @@ class Chat:
         return task
 
     async def shutdown(self):
-        self.observer.stop()
+        ending = self.observer.stop()
+        if ending:                                       # let "offline" reach the networks
+            await asyncio.gather(*(asyncio.to_thread(t.join, 1.5) for t in ending))
         self.stop_map_web()
         pending = [t for t in self._bg_tasks if not t.done()]
         for t in pending:
@@ -2878,11 +2886,13 @@ class Chat:
         those, and it answers about one test in four: with none in time, send `text` (N hops),
         or nothing after /ack hops off."""
         began = time.time()
-        if not self.settings.get("ack_hops", True):
+        hops = self.settings.get("ack_hops", True)
+        if not hops:
             text = ""
+        wait = self.MESHKIT_WAIT_HOPS if hops else self.MESHKIT_WAIT
         await asyncio.sleep(3)                          # let the flood of the test die down
         if self.settings.get("ack_link", True):
-            while time.time() - began < self.MESHKIT_WAIT:
+            while time.time() - began < wait and self.settings.get("ack_place"):
                 when, url, _ = self.meshkit_links.get(sender, (0, "", 0))
                 if when >= began - 2:
                     link = f"@[{sender}] route to MeshKit Bot: {url}"
@@ -2893,7 +2903,7 @@ class Chat:
                     await asyncio.sleep(2)              # let the bot's own post die down
                     break
                 await asyncio.sleep(1)
-        if text:
+        if text and self.settings.get("ack_place"):     # not switched off while waiting
             self.show_sent(("ch", idx), text, "me (bot)")
             await self.send_channel(idx, text)
         else:                                           # not answered: doesn't use up the limits
@@ -2909,6 +2919,7 @@ class Chat:
 
     # ---------- route links made by MeshKit's bot (meshkit.app) ----------
     MESHKIT_WAIT = 90                # seconds to wait for its answer to a test
+    MESHKIT_WAIT_HOPS = 30           # the same when "N hops" is sent without one: not too late
     MESHKIT_RE = re.compile(r"@\[(.+?)\] Heard you through (\d+) repeaters?\b.*?"
                             r"(https://meshkit\.app/p/[A-Za-z0-9_-]+)")
 
@@ -2981,7 +2992,7 @@ class Chat:
                  f"doesn't make one within {self.MESHKIT_WAIT} s")
         elif self.settings.get("ack_link", True):
             info(f"#test replies ON: the sender's meshkit.app route link, or N hops to {place} "
-                 f"if MeshKit doesn't answer them within {self.MESHKIT_WAIT} s")
+                 f"if MeshKit doesn't answer them within {self.MESHKIT_WAIT_HOPS} s")
         else:
             info(f"#test replies ON: @[sender] N hops to {place}")
 
@@ -4843,13 +4854,13 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
 </script></body></html>
 """
 
-    async def cmd_map(self, arg):
+    async def cmd_map(self, arg, show=True):
         """/map [repeaters]: every contact with a position (repeaters: only repeaters and
         rooms) on a map in the browser, like the app's map."""
         await self.mc.ensure_contacts(follow=True)
         word, _, who = arg.strip().partition(" ")
         if word.lower() == "route":
-            await self.map_route(who.strip())
+            await self.map_route(who.strip(), show)
             return
         if word.lower() == "web":
             self.cmd_map_web(who.strip().lower())
@@ -4942,7 +4953,7 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         if hidden:
             info(f"{DIM}{hidden} other contact{'s' if hidden != 1 else ''} keep{'s' if hidden == 1 else ''} "
                  f"their position private{RESET}")
-        await self.open_map()
+        await self.open_map(show)
 
     @staticmethod
     def logged_hops(text):
@@ -4955,7 +4966,7 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
 
     def last_route(self, name=""):
         """The latest logged message whose path is known: {when, who, where, text, hops}."""
-        found = last = None
+        found = partly = last = None             # a whole name wins over part of one
         want = name.lower()
         try:
             with open_log(self.log_file or DEFAULT_LOG_FILE) as f:
@@ -4971,10 +4982,12 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
                         continue
                     hops = [] if heard[2] == "direct" else self.logged_hops(heard[3])
                     if hops is not None and len(hops) == int(last[3] or 0) and want in last[2].lower():
-                        found = {"when": mt[1], "who": last[2], "where": last[1], "text": last[4], "hops": hops}
+                        partly = {"when": mt[1], "who": last[2], "where": last[1], "text": last[4], "hops": hops}
+                        if last[2].lower() == want:
+                            found = partly
         except OSError:
             pass
-        return found
+        return found or partly
 
     def place_hops(self, hops, end):
         """[(code, contact or None, sure, names)] for a path. A code several repeaters share is
@@ -4994,7 +5007,7 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             out.append((h, best, len(cands) == 1 and len(h) > 2, [c["adv_name"] for c in cands]))
         return out[::-1]
 
-    async def map_route(self, name):
+    async def map_route(self, name, show=True):
         """/map route [name]: draw the path of the latest message (from that name)."""
         r = self.last_route(name)
         if not r:
@@ -5032,7 +5045,7 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         title = f"Route of {r['who']}'s message, {r['where']} {r['when']}: {how}"
         if self.write_map({"title": title, "nodes": nodes, "links": [], "walk": [], "missing": [], "route": steps}):
             info(f"route map: {sum(bool(s['pos']) for s in steps)} of {len(steps)} points placed: {self.MAP_FILE}")
-            await self.open_map()
+            await self.open_map(show)
 
     def write_map(self, data):
         js = json.dumps(data).replace("</", "<\\/")            # can't close the <script> early
@@ -5109,7 +5122,10 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         async with server:
             await server.serve_forever()
 
-    async def open_map(self):
+    async def open_map(self, show=True):
+        """Show the map in this computer's browser (show=False: asked for on the web page)."""
+        if not show:
+            return
         if self.map_web_url:
             info(f"on your other devices: reload {self.map_web_url}")
         if shutil.which("xdg-open"):
@@ -5772,7 +5788,7 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             name = c["adv_name"]
             if c["public_key"] in keys or c.get("flags", 0) & 1 or self.has_saved_password(c):
                 return True
-            if any(t.startswith((f"me -> {name}:", f"{name}:", f"{name} SNR", f"{name} direct:"))
+            if any(t.startswith((f"me -> {name}:", f"{name}:", f"{name} SNR", f"{name} direct:", f"{name} direct SNR"))
                    or re.match(re.escape(name) + r" \d+ hops?\b", t) for t in talked):
                 return True
             return bool(c.get("type") in (2, 3) and has_me and self.has_loc(c) and self.distance_m(
