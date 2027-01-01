@@ -104,6 +104,7 @@ class App:
         self.root.geometry("960x620")
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.chat = None
+        self.panel = None
         self.closing = False
         self.dirty = False
         self.buffers = {}          # target (None = Activity) -> lines with ANSI colours
@@ -124,6 +125,7 @@ class App:
         for label, command in (("Advert", "/advert"), ("Advert (flood)", "/advert flood"),
                                ("My public key", "/pubkey"), ("Help", "/help")):
             ttk.Button(bar, text=label, command=lambda c=command: self.run(c)).pack(side="left", padx=2)
+        ttk.Button(bar, text="Repeaters", command=self.open_repeaters).pack(side="left", padx=2)
         self.status = ttk.Label(bar, text="not connected")
         self.status.pack(side="right")
 
@@ -140,6 +142,7 @@ class App:
         scroll.pack(side="left", fill="y")
         self.list.configure(yscrollcommand=scroll.set)
         self.list.bind("<<ListboxSelect>>", self.pick)
+        self.list.bind("<Button-3>", self.right_click)
         panes.add(left, weight=0)
 
         right = ttk.Frame(panes)
@@ -163,10 +166,7 @@ class App:
         vscroll = ttk.Scrollbar(right, command=self.view.yview)
         vscroll.pack(side="left", fill="y")
         self.view.configure(yscrollcommand=vscroll.set)
-        for code, color in COLORS.items():
-            self.view.tag_configure(code, foreground=color)
-        self.view.tag_configure("2", foreground="#777777")
-        self.view.tag_configure("1", font="TkHeadingFont")
+        self.color_tags(self.view)
         panes.add(right, weight=1)
 
         self.find_bar = ttk.Frame(right)
@@ -187,6 +187,29 @@ class App:
         self.root.bind_all("<Control-F>", self.find_open)          # with Caps Lock on
         self.view.tag_configure("found", background="#fff176")
         self.view.tag_configure("found_here", background="#ff9800")
+
+    @staticmethod
+    def color_tags(view):
+        for code, color in COLORS.items():
+            view.tag_configure(code, foreground=color)
+        view.tag_configure("2", foreground="#777777")
+        view.tag_configure("1", font="TkHeadingFont")
+
+    # ---------- repeaters ----------
+    def open_repeaters(self, contact=None):
+        if not self.chat:
+            return
+        if self.panel is None:
+            self.panel = RepeaterPanel(self)
+        self.panel.open(contact or self.chat.current_dm_contact())
+
+    def right_click(self, event):
+        """Right-click on a repeater or room in the list opens its controls."""
+        i = self.list.nearest(event.y)
+        target = self.rows[i] if 0 <= i < len(self.rows) else None
+        c = self.chat.dm_contact(target[1]) if self.chat and target and target[0] == "dm" else None
+        if c and c.get("type") in (2, 3):
+            self.open_repeaters(c)
 
     # ---------- find (Ctrl+F) ----------
     def find_open(self, _event=None):
@@ -247,28 +270,32 @@ class App:
 
     def output(self, text):
         """meshchat's print(): shown in the open view, and kept in Activity."""
+        if meshchat.PANEL.get():                        # started from the repeater window
+            meshchat.PANEL.get()(text)
+            return
         current = self.chat.target if self.chat else None
         self.add(current, text)
         if current is not None:
             self.add(None, text)
 
-    def insert(self, text):
-        at_end = self.view.yview()[1] > 0.99
-        self.view.configure(state="normal")
+    def insert(self, text, view=None):
+        view = view or self.view
+        at_end = view.yview()[1] > 0.99
+        view.configure(state="normal")
         tags = []
         for i, part in enumerate(ANSI.split(self.safe(meshchat.clean_screen(text)))):
             if i % 2:
                 for code in part.split(";"):
                     tags = [] if code in ("", "0") else tags + [code]
             elif part:
-                self.view.insert("end", part, tuple(tags))
-        self.view.insert("end", "\n")
-        extra = int(self.view.index("end-1c").split(".")[0]) - MAX_LINES
+                view.insert("end", part, tuple(tags))
+        view.insert("end", "\n")
+        extra = int(view.index("end-1c").split(".")[0]) - MAX_LINES
         if extra > 0:
-            self.view.delete("1.0", f"{extra + 1}.0")
-        self.view.configure(state="disabled")
+            view.delete("1.0", f"{extra + 1}.0")
+        view.configure(state="disabled")
         if at_end:
-            self.view.see("end")
+            view.see("end")
 
     def show_view(self):
         self.view.configure(state="normal")
@@ -376,12 +403,12 @@ class App:
             meshchat.info(f"{meshchat.RED}error: {type(e).__name__}: {e}")
 
     # ---------- dialogs (they don't stop the radio link while open) ----------
-    async def dialog(self, question, secret=False, yes_no=False):
+    async def dialog(self, question, secret=False, yes_no=False, parent=None):
         """The text typed ("y" for Yes), or None if cancelled."""
         done = asyncio.get_running_loop().create_future()
         win = tk.Toplevel(self.root)
         win.title("meshchat")
-        win.transient(self.root)
+        win.transient(parent or self.root)
         ttk.Label(win, text=self.safe(ANSI.sub("", question)), wraplength=420, padding=10).pack()
         value = tk.StringVar()
 
@@ -522,6 +549,169 @@ class App:
         if self.mc and address and not is_port(address) and sys.platform.startswith("linux"):
             mac = await meshchat.bt_mac_for(address)
             await meshchat.bounded(meshchat.bt_release(mac), 8)     # make sure the link is gone
+
+
+class RepeaterPanel:
+    """Checks and admin commands for one repeater or room server at a time."""
+
+    def __init__(self, app):
+        self.app, self.busy, self.by_label = app, False, {}
+        self.win = win = tk.Toplevel(app.root)
+        win.title("Repeaters")
+        win.geometry("900x600")
+        win.protocol("WM_DELETE_WINDOW", win.withdraw)   # keeps its text for the next time
+        self.buttons = []
+
+        top = ttk.Frame(win, padding=6)
+        top.pack(fill="x")
+        ttk.Label(top, text="Repeater or room").pack(side="left")
+        self.node = tk.StringVar()
+        self.box = ttk.Combobox(top, textvariable=self.node, postcommand=self.fill)
+        self.box.pack(side="left", fill="x", expand=True, padx=4)
+        self.button(top, "Log in...", self.login)
+
+        checks = ttk.LabelFrame(win, text="Checks", padding=4)
+        checks.pack(fill="x", padx=6)
+        for label, check in Chat.PANEL_CHECKS:
+            self.button(checks, label, lambda c=check: self.start(check=c))
+        admin = ttk.LabelFrame(win, text="Control (needs the admin password)", padding=4)
+        admin.pack(fill="x", padx=6, pady=4)
+        row = ttk.Frame(admin)
+        row.pack(fill="x")
+        for label, line in Chat.PANEL_LINES:
+            self.button(row, label, lambda ln=line: self.start(line=ln))
+        row = ttk.Frame(admin)
+        row.pack(fill="x", pady=4)
+        ttk.Label(row, text="Setting").pack(side="left")
+        self.hints = dict(Chat.PANEL_SETTINGS)
+        self.key = tk.StringVar(value=next(iter(self.hints)))
+        keys = ttk.Combobox(row, textvariable=self.key, values=list(self.hints), state="readonly", width=20)
+        keys.pack(side="left", padx=4)
+        self.value = tk.StringVar()
+        value = ttk.Entry(row, textvariable=self.value, width=24)
+        value.pack(side="left", padx=4)
+        value.bind("<Return>", lambda _: self.change())
+        self.button(row, "Read", lambda: self.start(line=f"get {self.key.get()}"))
+        self.button(row, "Change", self.change)
+        hint = ttk.Label(row, text=self.hints[self.key.get()], foreground="#777777")
+        hint.pack(side="left", padx=4)
+
+        def picked(_):
+            hint.configure(text=self.hints[self.key.get()])
+            self.value.set("")
+        keys.bind("<<ComboboxSelected>>", picked)
+        row = ttk.Frame(admin)
+        row.pack(fill="x")
+        ttk.Label(row, text="Other command").pack(side="left")
+        self.line = tk.StringVar()
+        other = ttk.Entry(row, textvariable=self.line)
+        other.pack(side="left", fill="x", expand=True, padx=4)
+        other.bind("<Return>", lambda _: self.send_line())
+        self.button(row, "Send", self.send_line)
+
+        self.state = ttk.Label(win, text="", padding=(8, 0))
+        self.state.pack(anchor="w")
+        out = ttk.Frame(win, padding=6)
+        out.pack(fill="both", expand=True)
+        self.view = tk.Text(out, wrap="none", state="disabled", font="TkFixedFont", padx=6, pady=4, height=8)
+        scroll = ttk.Scrollbar(out, command=self.view.yview)
+        across = ttk.Scrollbar(out, orient="horizontal", command=self.view.xview)
+        scroll.pack(side="right", fill="y")
+        across.pack(side="bottom", fill="x")
+        self.view.pack(side="left", fill="both", expand=True)
+        self.view.configure(yscrollcommand=scroll.set, xscrollcommand=across.set)
+        app.color_tags(self.view)
+        self.view.tag_configure("1", font="TkFixedFont")
+
+    def button(self, frame, text, command):
+        b = ttk.Button(frame, text=text, command=command)
+        b.pack(side="left", padx=2)
+        self.buttons.append(b)
+
+    def open(self, contact=None):
+        self.node_labels()
+        if contact and contact.get("type") in (2, 3) and not self.busy:
+            self.node.set(next(k for k, v in self.by_label.items() if v == contact["public_key"]))
+        elif not self.node.get() and self.by_label:
+            self.node.set(next(iter(self.by_label)))
+        self.win.deiconify()
+        self.win.lift()
+
+    def node_labels(self):
+        self.by_label = {}
+        for c in self.app.chat.panel_nodes():
+            label = self.app.safe(c["adv_name"])
+            if label in self.by_label:                   # two nodes with the same name
+                label += f" [{c['public_key'][:6]}]"
+            self.by_label[label] = c["public_key"]
+        return list(self.by_label)
+
+    def fill(self):
+        """The list to choose from: what matches the typed text, or all of them."""
+        names, typed = self.node_labels(), self.node.get().strip().lower()
+        some = [n for n in names if typed in n.lower()]
+        self.box.configure(values=names if self.node.get() in self.by_label or not some else some)
+
+    def contact(self):
+        names, typed = self.node_labels(), self.node.get().strip()
+        hits = [n for n in names if n == typed] or [n for n in names if typed and typed.lower() in n.lower()]
+        if len(hits) != 1:
+            self.show(f"{meshchat.YELLOW}" + ("several match; pick one from the list" if hits else "pick a repeater from the list"))
+            return None
+        self.node.set(hits[0])
+        return self.app.chat.mc.contacts.get(self.by_label[hits[0]])
+
+    def show(self, text):
+        self.app.insert(text, self.view)
+
+    def change(self):
+        if self.value.get().strip():
+            self.start(line=f"set {self.key.get()} {self.value.get().strip()}")
+        else:
+            self.show("type the new value first")
+
+    def send_line(self):
+        line = " ".join(self.line.get().split())
+        if line:
+            self.line.set("")
+            self.start(line=line)
+
+    def login(self):
+        self.start(line="ver", ask_password=True)        # the answer shows that it worked
+
+    def start(self, **what):
+        c = None if self.busy else self.contact()
+        if c:
+            self.app.chat.spawn(self.work(c, **what))
+
+    async def work(self, c, check=None, line=None, ask_password=False):
+        if self.busy:
+            return
+        self.busy = True
+        chat, name = self.app.chat, c["adv_name"]
+        for b in self.buttons:
+            b.state(["disabled"])
+        try:
+            password = None
+            if line is not None:
+                question = chat.panel_question(c, line)
+                if question and await self.app.dialog(question, yes_no=True, parent=self.win) != "y":
+                    self.show("cancelled; not sent")
+                    return
+                if ask_password or chat.panel_needs_password(c):
+                    password = await self.app.dialog(f"Admin password for {name} (saved once it works):",
+                                                     secret=True, parent=self.win)
+                    if not password:
+                        self.show("cancelled; not sent")
+                        return
+            self.state.configure(text=self.app.safe(f"waiting for {name}..."))
+            self.show(f"{meshchat.DIM}--- {name}: {check or line}{meshchat.RESET}")
+            await chat.panel_run(c, self.show, check=check, line=line, password=password)
+        finally:
+            self.busy = False
+            self.state.configure(text="")
+            for b in self.buttons:
+                b.state(["!disabled"])
 
 
 def main():

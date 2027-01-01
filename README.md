@@ -61,11 +61,16 @@ python3 meshchat_gui.py          # on Windows: py meshchat_gui.py
 It asks for the serial port (for example `COM5` or `/dev/ttyACM0`) or the Bluetooth address
 of the companion. Quit the terminal version first: the radio takes one program at a time.
 
+The Repeaters button (or a right-click on a repeater in the list) opens its controls: status,
+neighbors, telemetry, ping, advert, clock, GPS, reboot, and reading or changing settings.
+Commands need the repeater's admin password, and anything that changes it asks first.
+
 ## Web page
 
 `/map web on` serves meshchat at `http://<this computer's Tailscale address>:8093/`. It listens
 on the Tailscale address only, and only devices signed in with the same Tailscale account can
-open it, because the page can send messages. From source, keep `meshchat_web.py` next to
+open it, because the page can send messages and control repeaters (the Repeaters tab; only those whose
+admin password is already saved in meshchat take commands). From source, keep `meshchat_web.py` next to
 `meshchat.py`.
 
 ## Publishing a new version (maintainer)

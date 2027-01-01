@@ -94,6 +94,7 @@ class WebPage:
     def __init__(self, chat):
         self.chat, self.messages = chat, Messages(chat)
         self.owner, self.hosts, self.known = None, set(), {}
+        self.busy = False                                # one repeater command at a time
 
     # ---------- who may use it ----------
     async def identify(self, ip, port):
@@ -167,6 +168,8 @@ class WebPage:
             raise Refused("400 Bad Request", "bad request")
         if path == "/api/send":
             return self.reply(self.send(data.get("chat", ""), data.get("text", "")))
+        if path == "/api/repeater":
+            return self.reply(await self.repeater(data))
         if path == "/api/map":
             return self.reply(await self.draw(data.get("route")))
         raise Refused("404 Not Found", "not found")
@@ -190,6 +193,11 @@ class WebPage:
                 return "200 OK", "text/html", "<p>No map yet: use the map buttons.</p>", box
         if path == "/api/state":
             return self.reply(self.state())
+        if path == "/api/repeaters":
+            chat = self.chat
+            return self.reply({"nodes": [{"id": c["public_key"], "name": c["adv_name"], "kind": CONTACT_TYPES[c["type"]],
+                                          "saved": not chat.panel_needs_password(c)} for c in chat.panel_nodes()],
+                               "checks": chat.PANEL_CHECKS, "lines": chat.PANEL_LINES, "settings": chat.PANEL_SETTINGS})
         if path == "/api/messages":
             _, _, label = self.target(query.removeprefix("chat="))
             return self.reply([r for r in self.messages.update() if r["chat"] == label][-300:])
@@ -248,6 +256,31 @@ class WebPage:
             self.chat.spawn(self.chat.send_dm(to, text))
         return {"ok": True}
 
+    async def repeater(self, data):
+        """Run {"node", "check"} or {"node", "line", "sure"}; {"ask": question} first if it needs a yes."""
+        chat, c = self.chat, self.chat.mc.contacts.get(data.get("node", ""))
+        if not c or c.get("type") not in (2, 3):
+            raise Refused("404 Not Found", "no such repeater")
+        check, line = data.get("check"), " ".join(data.get("line", "").split())
+        if check is not None and check not in dict(map(reversed, chat.PANEL_CHECKS)) or check is None and not line:
+            raise Refused("400 Bad Request", "no such check, or nothing to send")
+        if not chat.connected:
+            raise Refused("503 Service Unavailable", "the radio is disconnected; not sent")
+        if check is None:
+            if chat.panel_needs_password(c):             # passwords are never typed into the page
+                raise Refused("400 Bad Request", f"no saved password: use /admin {c['adv_name']} in meshchat once")
+            question = chat.panel_question(c, line)
+            if question and data.get("sure") != question:
+                return {"ask": question}
+        if self.busy:
+            raise Refused("409 Conflict", "still waiting for the last command; not sent")
+        self.busy, out = True, []
+        try:
+            await chat.panel_run(c, out.append, check=check, line=line)
+        finally:
+            self.busy = False
+        return {"text": re.sub(r"\x1b\[[0-9;]*m", "", "\n".join(out))}
+
     async def draw(self, route):
         """Draw the map of all contacts (route None) or the route of a message."""
         def drawn():
@@ -274,7 +307,7 @@ header{grid-column:1/-1;display:flex;gap:10px;align-items:center;padding:8px 12p
 #status{color:var(--dim);flex:1}#status.off{color:var(--bad);font-weight:600}
 button,input{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 10px;min-width:0}
 button{cursor:pointer}button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
-#tabs{display:none}nav{border-right:1px solid var(--line);background:var(--side);display:flex;flex-direction:column;min-height:0;padding:8px}
+#tabs{display:flex;gap:6px}#tabs button[aria-pressed=true]{background:var(--on)}nav{border-right:1px solid var(--line);background:var(--side);display:flex;flex-direction:column;min-height:0;padding:8px}
 #list{overflow:auto;flex:1;margin-top:8px}
 #list button{display:block;width:100%;text-align:left;border:0;background:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #list button.on{background:var(--on)}#list button.new{font-weight:700}#list button.new::before{content:"\25cf ";color:var(--accent)}
@@ -285,17 +318,27 @@ button{cursor:pointer}button:focus-visible,input:focus-visible{outline:2px solid
 .day{color:var(--dim);font-size:12px;text-align:center;margin:10px 0}
 form{display:flex;gap:8px;padding:8px 12px;border-top:1px solid var(--line);align-items:center}form input{flex:1}
 #count{color:var(--dim);font-size:12px;white-space:nowrap}#count.over{color:var(--bad);font-weight:700}#error{color:var(--bad);padding:0 14px 6px}#error:empty{display:none}
-#map{display:flex;flex-direction:column;border-left:1px solid var(--line);min-height:0}#map div{display:flex;gap:8px;padding:8px}iframe{flex:1;border:0;background:#fff}
-@media(max-width:900px){body{grid-template:auto 1fr/1fr}nav,#chat,#map{display:none;border:0}#tabs{display:flex;gap:6px}#status{font-size:12px}
-body[data-tab=list] nav,body[data-tab=chat] #chat,body[data-tab=map] #map{display:flex}#tabs button[aria-pressed=true]{background:var(--on)}}
-</style></head><body data-tab="list">
+#map,#reps{display:flex;flex-direction:column;border-left:1px solid var(--line);min-height:0;min-width:0}#map div{display:flex;gap:8px;padding:8px}iframe{flex:1;border:0;background:#fff}
+#reps>div,#reps form{display:flex;flex-wrap:wrap;gap:8px;padding:8px;border:0}#reps select{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px;min-width:0}
+#node{flex:1}#reps h2{font-size:13px;margin:4px 8px 0;color:var(--dim)}#reps button:disabled{opacity:.5;cursor:default}#key{max-width:45%}#value{flex:1 1 140px}
+#out{flex:1;overflow:auto;margin:0;padding:10px;border-top:1px solid var(--line);font:13px/1.4 ui-monospace,monospace;white-space:pre;min-height:120px}
+@media(min-width:901px){#tabs [data-tab=list],#tabs [data-tab=chat]{display:none}body[data-right=map] #reps,body[data-right=reps] #map{display:none}}
+@media(max-width:900px){body{grid-template:auto 1fr/1fr}header{flex-wrap:wrap}nav,#chat,#map,#reps{display:none;border:0}#status{font-size:12px}
+body[data-tab=list] nav,body[data-tab=chat] #chat,body[data-tab=map] #map,body[data-tab=reps] #reps{display:flex}}
+</style></head><body data-tab="list" data-right="map">
 <header><strong id="me">meshchat</strong><span id="status">connecting...</span>
-<span id="tabs"><button data-tab="list">Chats</button><button data-tab="chat">Messages</button><button data-tab="map">Map</button></span></header>
+<span id="tabs"><button data-tab="list">Chats</button><button data-tab="chat">Messages</button><button data-tab="map">Map</button><button data-tab="reps">Repeaters</button></span></header>
 <nav><input id="search" type="search" placeholder="Search contacts" aria-label="Search contacts"><div id="list"></div></nav>
 <section id="chat"><div id="log" aria-live="polite"></div><div id="error" role="alert"></div>
 <form id="form"><input id="text" autocomplete="off" aria-label="Message"><span id="count"></span><button>Send</button></form></section>
 <section id="map"><div><button id="latest">Latest route</button><button id="everyone">All contacts</button></div>
 <iframe title="Map" src="/map"></iframe></section>
+<section id="reps"><div><select id="node" aria-label="Repeater"></select></div>
+<h2>Checks</h2><div id="checks"></div>
+<h2>Control (admin)</h2><div id="lines"></div>
+<form id="setting"><select id="key" aria-label="Setting"></select><input id="value" autocomplete="off" aria-label="New value"><button type="button" id="read">Read</button><button>Change</button></form>
+<form id="other"><input id="line" autocomplete="off" placeholder="Other repeater command" aria-label="Other repeater command"><button>Send</button></form>
+<pre id="out" aria-live="polite"></pre></section>
 <script nonce="__NONCE__">
 const $ = i => document.getElementById(i), body = document.body;
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
@@ -303,7 +346,10 @@ let state = null, open = localStorage.open || "", drawn = "", seen = JSON.parse(
 const api = async (path, data) => {
   const r = await fetch(path, data ? {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data)} : {});
   const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); return j; };
-const tab = t => { body.dataset.tab = t; document.querySelectorAll("#tabs button").forEach(b => b.setAttribute("aria-pressed", b.dataset.tab === t)); };
+const wide = matchMedia("(min-width:901px)");
+const pressed = () => document.querySelectorAll("#tabs button").forEach(b => b.setAttribute("aria-pressed", b.dataset.tab === (wide.matches ? body.dataset.right : body.dataset.tab)));
+const tab = t => { body.dataset.tab = t; if (t === "map" || t === "reps") body.dataset.right = t; pressed(); if (t === "reps") repeaters(); };
+wide.onchange = pressed;
 document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => tab(b.dataset.tab)); tab("list");
 const current = () => state && state.chats.find(c => c.id === open);
 function list() {
@@ -359,6 +405,34 @@ $("form").onsubmit = async e => { e.preventDefault(); const text = $("text").val
   count(); setTimeout(refresh, 300); };
 async function map(data) { $("error").textContent = ""; try { await api("/api/map", data); document.querySelector("iframe").src = "/map?" + Date.now(); tab("map"); }
   catch (e) { $("error").textContent = e.message; tab("chat"); } }
+async function repeaters() {
+  let d; try { d = await api("/api/repeaters"); } catch (e) { $("out").textContent = e.message; return; }
+  const keep = $("node").value || localStorage.node, groups = [["Saved password", true], ["No saved password (checks only)", false]];
+  $("node").replaceChildren(...groups.map(([label, saved]) => { const g = el("optgroup"); g.label = label;
+    g.append(...d.nodes.filter(n => n.saved === saved).map(n => { const o = el("option", "", n.name + (n.kind === "room" ? " (room)" : "")); o.value = n.id; return o; })); return g; }).filter(g => g.children.length));
+  if (d.nodes.some(n => n.id === keep)) $("node").value = keep;
+  if ($("checks").children.length) return;
+  const make = (key, [label, v]) => { const b = el("button", "", label); b.onclick = () => control({[key]: v}); return b; };
+  $("checks").append(...d.checks.map(a => make("check", a))); $("lines").append(...d.lines.map(a => make("line", a)));
+  $("key").append(...d.settings.map(([k, hint]) => { const o = el("option", "", k); o.value = k; o.dataset.hint = hint; return o; }));
+  ($("key").onchange = () => { $("value").value = ""; $("value").placeholder = $("key").selectedOptions[0].dataset.hint; })();
+}
+async function control(what) {
+  const node = $("node").value, buttons = document.querySelectorAll("#reps button, #node"), name = $("node").selectedOptions[0]?.textContent;
+  if (!node) return false;
+  const say = t => { $("out").textContent += t + "\n"; $("out").scrollTop = $("out").scrollHeight; };
+  localStorage.node = node; buttons.forEach(b => b.disabled = true);
+  try {
+    say(`--- ${name}: ${what.check || what.line}`);
+    let r = await api("/api/repeater", {node, ...what});
+    if (r.ask) { if (!confirm(r.ask)) { say("cancelled; not sent"); return false; } r = await api("/api/repeater", {node, ...what, sure: r.ask}); }
+    say(r.text); return true;
+  } catch (e) { say(e instanceof TypeError ? "can't reach meshchat" : e.message); return false; }
+  finally { buttons.forEach(b => b.disabled = false); }
+}
+$("read").onclick = () => control({line: "get " + $("key").value});
+$("setting").onsubmit = async e => { e.preventDefault(); const v = $("value").value.trim(); if (v && await control({line: `set ${$("key").value} ${v}`})) $("value").value = ""; };
+$("other").onsubmit = async e => { e.preventDefault(); const v = $("line").value.trim(); if (v && await control({line: v})) $("line").value = ""; };
 $("latest").onclick = () => map({route: ""}); $("everyone").onclick = () => map({});
 $("text").oninput = count; $("search").oninput = () => state && list();
 refresh(); setInterval(() => { if (!document.hidden) refresh(); }, 3000); document.onvisibilitychange = () => { if (!document.hidden) refresh(); };

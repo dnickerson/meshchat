@@ -91,7 +91,8 @@ Repeaters and rooms
   /map route [name]  the path of the latest message (from that name) drawn on the map,
                      with its repeaters in order
   /map web [on | off]   meshchat as a web page: chats and the map, for your other
-                     devices (only ones with your own Tailscale login; saved)
+                     devices (only ones with your own Tailscale login; saved).
+                     Its Repeaters tab checks and controls repeaters
   /map [repeaters]   every contact that shares its position on a map in your browser,
                      like the app's map (tick boxes show/hide each kind), with
                      who-hears-whom links (from /neighbors) and walk-test points
@@ -178,6 +179,7 @@ meshchat /dev/ttyACM0. It waits for the companion and reconnects if it is unplug
 
 import argparse
 import asyncio
+import contextvars
 import base64
 import csv
 import builtins
@@ -344,7 +346,14 @@ def help_lines(lines):
     return out
 
 
+# where the output of a command started from a repeater panel goes, instead of the screen
+PANEL = contextvars.ContextVar("panel", default=None)
+
+
 def print(*args, **kwargs):
+    if PANEL.get():
+        PANEL.get()(kwargs.get("sep", " ").join(str(a) for a in args))
+        return
     """print() with every text argument passed through clean_screen, wrapped to the window."""
     args = [clean_screen(a) if isinstance(a, str) else a for a in args]
     if len(args) == 1 and isinstance(args[0], str) and sys.__stdout__ and sys.__stdout__.isatty():
@@ -4107,6 +4116,96 @@ class Chat:
                 queue.remove(fut)
             if not queue:
                 self._cli_capture.pop(key, None)
+
+    # ---------- repeater panels (window version and web page) ----------
+    PANEL_CHECKS = (("Status", "status"), ("Neighbors", "neighbors"), ("Telemetry", "telemetry"),
+                    ("Ping", "ping"), ("Details", "details"))
+    PANEL_LINES = (("Send advert", "advert"), ("Sync clock", "clock sync"), ("Clock", "clock"),
+                   ("Firmware", "ver"), ("GPS", "gps"), ("Reboot", "reboot"))
+    PANEL_SETTINGS = (("name", "its name on the mesh"), ("tx", "transmit power, dBm"),
+                      ("radio", "MHz,kHz,SF,CR; then reboot"), ("repeat", "on or off"),
+                      ("advert.interval", "minutes between nearby adverts, 0 = off"),
+                      ("flood.advert.interval", "hours between mesh-wide adverts, 0 = off"),
+                      ("flood.max", "most hops it passes on"), ("agc.reset.interval", "seconds, 0 = never"),
+                      ("radio.rxgain", "on or off"), ("lat", "latitude"), ("lon", "longitude"),
+                      ("owner.info", "public text about the owner"))
+    PANEL_TIMEOUT = 15                                   # seconds to wait for an answer
+    HARMLESS = re.compile(r"(ver|board|clock|clock sync|advert|neighbors|gps|get \S+)")
+
+    def panel_nodes(self):
+        """Repeaters and rooms for a panel: those with a saved password first."""
+        return sorted((c for c in self.mc.contacts.values() if c.get("type") in (2, 3)),
+                      key=lambda c: (not self.has_saved_password(c), c["adv_name"].lower()))
+
+    def panel_question(self, c, line):
+        """What to ask before sending this command, or None if it changes nothing that matters."""
+        if self.HARMLESS.fullmatch(line):
+            return None
+        name = c["adv_name"]
+        if line == "reboot":
+            return f"Reboot {name}? It is off the mesh for a short while."
+        risky = re.match(r"(set (radio|tx|repeat|freq)|tempradio|erase|start ota|poweroff|shutdown)\b", line)
+        return f"Send '{line}' to {name}?" + (
+            " A wrong value can cut it off, so that only someone at the repeater can fix it." if risky else "")
+
+    def panel_needs_password(self, c):
+        return not self.has_saved_password(c) and not self.sessions.get(c["public_key"], {}).get("admin")
+
+    async def panel_run(self, c, out, check=None, line=None, password=None):
+        """Run one check or one admin command on repeater c; out(text) gets what it prints."""
+        token = PANEL.set(out)
+        try:
+            if not self.connected:
+                info(f"{RED}the radio is disconnected")
+            elif check is not None:
+                await self.mc.ensure_contacts(follow=True)
+                name = c["adv_name"]
+                await {"status": lambda: self.cmd_health(name), "neighbors": lambda: self.cmd_neighbors(name),
+                       "telemetry": lambda: self.telemetry(c), "ping": lambda: self.ping(c),
+                       "details": lambda: self.show_contact(c)}[check]()
+            else:
+                await self.panel_line(c, line, password)
+        except Exception as e:
+            info(f"{RED}error: {type(e).__name__}: {e}")
+        finally:
+            PANEL.reset(token)
+
+    async def panel_line(self, c, line, password=None):
+        name, key = c["adv_name"], c["public_key"]
+        if re.search(r"password|prv\.key", line, re.I):        # would end up in the chat log
+            info(f"passwords and keys can't be read or changed here; use /admin {name}")
+            return
+        if len(line.encode()) > MAX_BYTES:
+            info(f"{RED}the command is too long (max {MAX_BYTES} bytes); not sent")
+            return
+        for attempt in (1, 2):
+            ok, responded = await self.login(c, password, quiet=True, require_admin=True)
+            if not ok:
+                info(f"{RED}{name}: " + ("login refused (wrong password?)" if responded else
+                                         "no answer to login (out of range, or a wrong password)"))
+                return
+            if not self.sessions.get(key, {}).get("admin"):
+                info(f"{RED}{name}: that password gives guest access only; not sent")
+                return
+            print(f"{DIM}{stamp()}{RESET} {BOLD}> {line}{RESET}")
+            if line == "reboot":                          # it restarts instead of answering
+                reply = await self.repeater_cli(c, line, timeout=3)
+                self.sessions.pop(key, None)
+                print(f"   {name}: {reply}" if reply else
+                      f"   sent; a reboot isn't answered. Check Status in a minute.")
+                return
+            reply = await self.repeater_cli(c, line, timeout=self.PANEL_TIMEOUT)
+            if reply is not None:
+                for ln in (reply or "OK").splitlines():
+                    print(f"   {ln}")
+                return
+            self.sessions.pop(key, None)                  # it may have forgotten the login
+            if attempt == 1 and self.HARMLESS.fullmatch(line) and line != "advert":
+                info(f"no answer; logging in again and repeating it")
+                continue
+            info(f"{YELLOW}no answer from {name}" + ("" if self.HARMLESS.fullmatch(line) and line != "advert" else
+                 ": it may still have done it, so check before repeating"))
+            return
 
     @staticmethod
     def gps_fix(reply):
