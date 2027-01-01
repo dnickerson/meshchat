@@ -12,6 +12,13 @@ Linux computer.
   daytime charging push
 - `/help <words>` searches the help
 - A walk-test bot that answers with how well it heard you (SNR, RSSI, hops, route)
+- `/find` (Ctrl+F) searches every chat; the chat and packet logs rotate by themselves
+- `/map route` draws the path a message took, repeater by repeater
+- `/map web on`: the chats and the map in a browser, for your other devices on Tailscale
+- `/observer` feeds what your companion hears to MeshCore observer networks (off until you
+  turn it on)
+- `/ack` answers tests on #test, with the sender's meshkit.app route link when there is one
+- `/trim` removes old contacts, with undo
 - Desktop notifications, optional offline voice input (`/.`)
 - `/update` installs new versions from this repository's releases
 
@@ -36,7 +43,8 @@ Needs a Linux with glibc 2.39 or newer (for example Linux Mint 22 or Ubuntu 24.0
 ## Run from source
 
 ```
-pip install meshcore prompt_toolkit bleak        # faster-whisper too, for voice input
+pip install meshcore prompt_toolkit bleak        # faster-whisper too, for voice input;
+                                                 # paho-mqtt for /observer
 python3 meshchat.py
 ```
 
@@ -52,6 +60,13 @@ python3 meshchat_gui.py          # on Windows: py meshchat_gui.py
 
 It asks for the serial port (for example `COM5` or `/dev/ttyACM0`) or the Bluetooth address
 of the companion. Quit the terminal version first: the radio takes one program at a time.
+
+## Web page
+
+`/map web on` serves meshchat at `http://<this computer's Tailscale address>:8093/`. It listens
+on the Tailscale address only, and only devices signed in with the same Tailscale account can
+open it, because the page can send messages. From source, keep `meshchat_web.py` next to
+`meshchat.py`.
 
 ## Publishing a new version (maintainer)
 

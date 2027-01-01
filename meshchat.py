@@ -18,6 +18,8 @@ Chatting
                      members who are offline. The password is saved once it works.
   /back              go back to the last person who messaged you, or the previous chat
   /history [n]       recent lines of the current chat from the chat log
+  /find <text>       messages with this text or sender, in every chat (Ctrl+F; press it
+                     again to go back to what you were typing)
   /split [right | below | off]
                      open a second pane for everything outside the current chat: other
                      channels and people, all adverts, paths, battery readings (needs
@@ -47,6 +49,10 @@ Contacts
   /heard [name]      contacts by when they were last heard
   /add [name|key]    list or add pending contacts (when auto-add is off)
   /remove <name>     remove a contact from the companion
+  /trim [days] | keep <count> | undo
+                     remove contacts not heard for some days (default 7), or the oldest
+                     until <count> are left; shows them and asks first. Keeps favourites,
+                     people you've messaged, saved logins and this mesh's repeaters
 
 Mesh and routes
   /ping <name>       round trip time, and the route there and back
@@ -82,6 +88,10 @@ Repeaters and rooms
                      this companion included; /trend companion for just this one:
                      charging or draining now, plus the same day/night figures)
   /trend [name] post [room]   ...and post it to TTRoom (asks first)
+  /map route [name]  the path of the latest message (from that name) drawn on the map,
+                     with its repeaters in order
+  /map web [on | off]   meshchat as a web page: chats and the map, for your other
+                     devices (only ones with your own Tailscale login; saved)
   /map [repeaters]   every contact that shares its position on a map in your browser,
                      like the app's map (tick boxes show/hide each kind), with
                      who-hears-whom links (from /neighbors) and walk-test points
@@ -125,15 +135,28 @@ This companion
                      misspelled words are underlined as you type; F7 fixes the last one
                      (again: next suggestion, then your spelling). On by default; saved
 
+Observer feed (off until you turn it on)
+  /observer          feed what this companion hears to MeshCore observer networks; shows
+                     their state. Needs paho-mqtt (pip install paho-mqtt)
+  /observer region <code>   your area: the nearest big airport, e.g. CLT (do this first)
+  /observer list | on <network> | off [network]
+                     the networks; start one (asks first), or stop one or all (saved)
+  /observer add <name> <url> [token | <user>]  |  remove <name>
+                     another network, e.g. wss://host:443/ or mqtts://host:8883
+
 Walk-test bot (leave meshchat running at home, walk with another companion)
   /bot on <contact>  auto-reply to that contact's messages with how they were heard:
                      SNR, RSSI, hops, route back, distance (if it shares position).
                      They text: anything = signal test, "stats" = their summary,
                      "ping" = round-trip time, "trace" = signal at each repeater
-                     on the way, "trend" = battery trend, "report" = battery of every repeater and room (a
+                     on the way, "trend" = battery trend, "route" = their meshkit.app
+                     route link (or the repeaters their DM came through), "report" = battery of every repeater and room (a
                      check up to 30 minutes old is reused), "help" = this list. The
                      setting is saved.
-  /ack on <place> | off   answer tests on #test with "@[name] N hops to <place>"
+  /ack on <place> | off   answer tests on #test with the meshkit.app route link MeshKit's
+                     bot made for them, or "@[name] N hops to <place>" if it made none
+  /ack link on | off   off: always answer with N hops
+  /ack hops on | off   off: answer only with a link, and stay silent if there is none
   /bot off | add <contact> | remove <contact> | stats
                      Every test is also saved to walktest.csv (for a coverage map).
 
@@ -155,10 +178,12 @@ meshchat /dev/ttyACM0. It waits for the companion and reconnects if it is unplug
 
 import argparse
 import asyncio
+import base64
 import csv
 import builtins
 from html import escape
 import hashlib
+import io
 import json
 import math
 import os
@@ -218,11 +243,11 @@ TRACE_DEFAULT_TIMEOUT = 7.5
 TRACE_PROBE_GAP = 0.25
 
 COMMANDS = ["/to", "/ch", "/back", "/contacts", "/channels", "/flood", "/retries",
-            "/refresh", "/history", "/split", "/showadverts", "/heard", "/info", "/analyze",
+            "/refresh", "/history", "/find", "/split", "/showadverts", "/heard", "/info", "/analyze",
             "/trace", "/bestpath", "/path",
-            "/add", "/remove", "/bat", "/health", "/admin", "/room", "/done",
+            "/add", "/remove", "/trim", "/bat", "/health", "/admin", "/room", "/done",
             "/manage", "/ping", "/telemetry", "/location", "/neighbors", "/gps", "/discover",
-            "/advert", "/notify", "/spell", "/bot", "/ack", "/report", "/trend", "/map", "/companion", "/pubkey", "/voice", "/update", "/version", "/help", "/quit"]
+            "/advert", "/notify", "/spell", "/bot", "/ack", "/report", "/trend", "/map", "/observer", "/companion", "/pubkey", "/voice", "/update", "/version", "/help", "/quit"]
 # a short line starting with one of these is probably a command typed without its "/"
 COMMAND_WORDS = {c[1:] for c in COMMANDS} | {"q", "exit", "r", "h", "adverts", "settings"}
 CONTACT_ARG_CMDS = {"/manage", "/pubkey", "/ping", "/telemetry", "/to", "/heard", "/info", "/remove", "/trace", "/bestpath", "/path"}
@@ -326,6 +351,37 @@ def print(*args, **kwargs):
     builtins.print(*args, **kwargs)
 
 
+LOG_MAX = {"chat": 5_000_000, "packets": 20_000_000}     # bytes before a log is rotated
+LOG_KEEP = 5                                             # old files kept: .1 (newest) to .5
+
+
+def rotate_log(path, limit):
+    """Once path reaches limit bytes: path -> path.1 -> ... -> path.5, the oldest dropped."""
+    try:
+        if os.path.getsize(path) < limit:
+            return
+        for i in range(LOG_KEEP - 1, 0, -1):
+            if os.path.exists(f"{path}.{i}"):
+                os.replace(f"{path}.{i}", f"{path}.{i + 1}")
+        os.replace(path, f"{path}.1")
+    except OSError:
+        pass
+
+
+def open_log(path):
+    """A log and its rotated files as one text stream, oldest first. OSError if there is none."""
+    parts = []
+    for name in [f"{path}.{i}" for i in range(LOG_KEEP, 0, -1)] + [path]:
+        try:
+            with open(name, encoding="utf-8", errors="ignore") as f:
+                parts.append(f.read())
+        except FileNotFoundError:
+            continue
+    if not parts:
+        raise FileNotFoundError(path)
+    return io.StringIO("".join(parts))
+
+
 def log(direction, chat, who, text, log_file=DEFAULT_LOG_FILE):
     """Append one plain-text line to the chat log in local chronological order."""
     if not log_file:
@@ -335,6 +391,7 @@ def log(direction, chat, who, text, log_file=DEFAULT_LOG_FILE):
     chat, who, text = (clean_text(re.sub(r"[\r\n]+", " ", str(v))) for v in (chat, who, text))
     try:
         os.makedirs(os.path.dirname(os.path.abspath(log_file)), exist_ok=True)
+        rotate_log(log_file, LOG_MAX["chat"])
         fd = os.open(log_file, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(f"{when}  {direction:<4} {chat:<18} {who}: {text}\n")
@@ -891,6 +948,258 @@ def install_update(assets):
     return name
 
 
+# ---------- /observer: feed heard packets to MeshCore observer networks ----------
+# url, and how to log in: "token" = a login signed by the companion itself, no account needed.
+# The message format follows github.com/agessaman/meshcore-packet-capture (MIT).
+OBSERVER_NETWORKS = {
+    "letsmesh": {"url": "wss://mqtt-us-v1.letsmesh.net:443/", "auth": "token"},
+    "letsmesh-eu": {"url": "wss://mqtt-eu-v1.letsmesh.net:443/", "auth": "token"},
+    "meshmapper": {"url": "wss://mqtt.meshmapper.net:443/", "auth": "token"},
+    "meshomatic": {"url": "wss://us-east.meshomatic.net:443/mqtt", "auth": "token"},
+    "waev": {"url": "wss://mqtt.waev.app:443/", "auth": "token", "ttl": 3600, "retain": False},
+}
+OBSERVER_SCHEMES = {"mqtt": ("tcp", False, 1883), "mqtts": ("tcp", True, 8883),
+                    "ws": ("websockets", False, 80), "wss": ("websockets", True, 443)}
+
+
+def observer_url(url):
+    """(host, port, transport, tls, path) of a broker address, or None if it isn't one."""
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(url)
+        transport, tls, port = OBSERVER_SCHEMES[u.scheme.lower()]
+        return (u.hostname, u.port or port, transport, tls, u.path or "/") if u.hostname else None
+    except (KeyError, ValueError):
+        return None
+
+
+def observer_packet(raw, snr, rssi, name, key):
+    """The message observers publish for one received packet, or None if it is cut short."""
+    from datetime import datetime, timezone
+    if len(raw) < 2:
+        return None
+    route, kind = raw[0] & 3, (raw[0] >> 2) & 15
+    at = 5 if route in (0, 3) else 1                     # transport codes come before the path
+    if len(raw) <= at:
+        return None
+    size, count = (raw[at] >> 6) + 1, raw[at] & 63
+    path, payload = raw[at + 1:at + 1 + size * count], raw[at + 1 + size * count:]
+    if len(path) < size * count:
+        return None
+    digest = hashlib.sha256(bytes([kind]) + (bytes([raw[at], 0]) if kind == 9 else b"") + payload)
+    now = datetime.now(timezone.utc)
+    msg = {"origin": name, "origin_id": key.upper(), "timestamp": now.isoformat(), "type": "PACKET",
+           "direction": "rx", "time": now.strftime("%H:%M:%S"), "date": now.strftime("%d/%m/%Y"),
+           "len": str(len(raw)), "packet_type": str(kind), "route": "FFDT"[route],
+           "payload_len": str(len(payload)), "raw": raw.hex().upper(), "SNR": str(snr), "RSSI": str(rssi),
+           "hash": digest.hexdigest()[:16].upper()}
+    if route == 2:
+        msg["path"] = ",".join(path[i:i + size].hex() for i in range(0, len(path), size))
+    return msg
+
+
+class Observer:
+    """Sends every packet the companion hears to the chosen networks. Packets go out exactly
+    as heard (channel and private texts stay encrypted); the private key stays in the radio."""
+    STATUS_EVERY = 300
+    RETRY = 120                                          # seconds before signing in again
+
+    def __init__(self, chat):
+        self.chat = chat
+        self.links = {}          # network -> {"client", "state", "sent", "expires", "task"}
+        self.device = None       # model and firmware, asked once
+
+    @property
+    def config(self):
+        return self.chat.settings.get("observer", {})
+
+    def network(self, name):
+        return self.config.get("custom", {}).get(name) or OBSERVER_NETWORKS.get(name)
+
+    @property
+    def me(self):
+        info_ = self.chat.mc.self_info or {}
+        return info_.get("name", "?"), info_.get("public_key", "").upper()
+
+    def topic(self, kind):
+        return f"meshcore/{self.config['region']}/{self.me[1]}/{kind}"
+
+    def start(self):
+        """Connect to the networks that are on and not connected yet."""
+        if not self.config.get("region"):
+            return
+        for name in self.config.get("on", []):
+            if name not in self.links and self.network(name):
+                link = self.links[name] = {"client": None, "state": "connecting", "sent": 0, "expires": 0}
+                link["task"] = self.chat.spawn(self.run(name, link))
+
+    def stop(self, name=None):
+        for n in [name] if name else list(self.links):
+            link = self.links.pop(n, None)
+            if not link:
+                continue
+            link["task"].cancel()
+            client = link["client"]
+            if client is not None:
+                if client.is_connected():
+                    client.publish(self.topic("status"), self.status_text("offline"),
+                                   retain=self.network(n).get("retain", True) if self.network(n) else True)
+                client.disconnect()
+                client.loop_stop()
+
+    async def token(self, net, host):
+        """(login token, when it expires), signed inside the companion."""
+        from Crypto.PublicKey import ECC
+        from Crypto.Signature import eddsa
+        now, key = int(time.time()), self.me[1]
+        expires = now + net.get("ttl", 86400)
+        b64 = lambda d: base64.urlsafe_b64encode(json.dumps(d, separators=(",", ":")).encode()).rstrip(b"=")
+        text = b64({"alg": "Ed25519", "typ": "JWT"}) + b"." + b64(
+            {"publicKey": key, "iat": now, "exp": expires, "aud": net.get("audience", host),
+             "client": f"meshchat/{VERSION}"})
+        why = "no answer"
+        for attempt in range(3):         # another command in between can spoil a signature
+            ev = await self.chat.mc.commands.sign(text)
+            if ev.type != EventType.ERROR:
+                sig = ev.payload.get("signature", b"")
+                sig = bytes.fromhex(sig) if isinstance(sig, str) else bytes(sig)
+                try:
+                    eddsa.new(eddsa.import_public_key(bytes.fromhex(key)), "rfc8032").verify(text, sig)
+                    return f"{text.decode()}.{sig.hex()}", expires
+                except ValueError:
+                    why = "the signature was wrong"
+            else:
+                why = str(ev.payload)
+            await asyncio.sleep(1)
+        raise RuntimeError(f"the companion couldn't sign the login ({why})")
+
+    def status_text(self, status, stats=None):
+        from datetime import datetime, timezone
+        name, key = self.me
+        s = self.chat.mc.self_info or {}
+        msg = {"status": status, "timestamp": datetime.now(timezone.utc).isoformat(), "origin": name,
+               "origin_id": key}
+        if status == "online":
+            msg.update(self.device or {"model": "unknown", "firmware_version": "unknown"})
+            msg["radio"] = ",".join(str(s.get(k, 0)) for k in ("radio_freq", "radio_bw", "radio_sf", "radio_cr"))
+            msg["client_version"] = f"meshchat/{VERSION}"
+            if stats:
+                msg["stats"] = stats
+        return json.dumps(msg)
+
+    async def stats(self):
+        out = {}
+        for query in ("get_stats_core", "get_stats_radio", "get_stats_packets"):
+            try:
+                ev = await getattr(self.chat.mc.commands, query)()
+                if ev.type != EventType.ERROR:
+                    out.update(ev.payload)
+            except Exception:
+                pass
+        if "recv" in out:
+            out["packets_received"], out["packets_sent"] = out["recv"], out.get("sent", 0)
+        return out
+
+    def login_result(self, name, link, error):
+        """Runs in the event loop after each connection attempt or loss."""
+        state = f"refused: {error}" if error else "connected"
+        if state != link["state"]:
+            link["state"] = state
+            self.chat.log("STAT", "observer", name, state)
+            info(f"{YELLOW if error else GREEN}observer {name}: {state}")
+        link["changed"].set()
+
+    async def run(self, name, link):
+        """Keep one network connected: sign in, report status, renew the login in time."""
+        try:
+            import paho.mqtt.client as mqtt
+        except ImportError:
+            link["state"] = "needs paho-mqtt (pip install paho-mqtt)"
+            info(f"{YELLOW}observer {name}: {link['state']}")
+            return
+        net = self.network(name)
+        host, port, transport, tls, path = observer_url(net["url"])
+        loop = asyncio.get_running_loop()
+        link["changed"] = asyncio.Event()
+        retain = net.get("retain", True)
+        if self.device is None:
+            try:
+                q = (await self.chat.mc.commands.send_device_query()).payload or {}
+                self.device = {"model": str(q.get("model", "unknown")), "firmware_version": str(q.get("ver", "unknown"))}
+            except Exception:
+                pass
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, transport=transport,
+                             client_id=f"meshchat_{self.me[1][:14]}")
+        # paho calls these from its own thread
+        client.on_connect = lambda c, u, f, reason, p: loop.call_soon_threadsafe(
+            self.login_result, name, link, str(reason) if reason.is_failure else None)
+
+        def lost(c, u, f, reason, p):
+            def note():
+                if link["state"] == "connected":
+                    link["state"] = "reconnecting"
+            loop.call_soon_threadsafe(note)
+        client.on_disconnect = lost
+        client.reconnect_delay_set(5, 300)
+        if tls:
+            client.tls_set()
+        if transport == "websockets":
+            client.ws_set_options(path=path)
+        client.will_set(self.topic("status"), self.status_text("offline"), retain=retain)
+        started = False
+        while True:
+            try:
+                if net["auth"] == "token" and (time.time() > link["expires"] - net.get("ttl", 86400) * 0.2
+                                               or link["state"].startswith("refused")):
+                    token, link["expires"] = await self.token(net, host)
+                    client.username_pw_set(f"v1_{self.me[1]}", token)
+                elif net["auth"] == "password" and not started:
+                    client.username_pw_set(net.get("user", ""), self.chat.passwords.get(f"observer:{name}", ""))
+                if not started:
+                    link["client"] = client
+                    client.connect_async(host, port, keepalive=55)
+                    client.loop_start()
+                    started = True
+                if client.is_connected():
+                    client.publish(self.topic("status"), self.status_text("online", await self.stats()), retain=retain)
+            except (RuntimeError, OSError, ValueError) as e:
+                if link["state"] != f"problem: {e}":
+                    link["state"] = f"problem: {e}"
+                    info(f"{YELLOW}observer {name}: {e}; trying again")
+            link["changed"].clear()
+            try:                                         # a new connection reports its status at once
+                await asyncio.wait_for(link["changed"].wait(),
+                                       self.STATUS_EVERY if client.is_connected() else self.RETRY)
+                if link["state"].startswith("refused"):
+                    await asyncio.sleep(self.RETRY)
+            except asyncio.TimeoutError:
+                pass
+
+    def packet(self, p):
+        """Pass on one received packet (an RX_LOG_DATA payload)."""
+        up = [k for k in self.links.values() if k["client"] is not None and k["client"].is_connected()]
+        if not up:
+            return
+        try:
+            msg = observer_packet(bytes.fromhex(p.get("payload") or ""), p.get("snr"), p.get("rssi"), *self.me)
+        except (ValueError, TypeError):
+            return
+        if msg:
+            text = json.dumps(msg)
+            for link in up:
+                link["client"].publish(self.topic("packets"), text)
+                link["sent"] += 1
+
+    def show(self):
+        region = self.config.get("region")
+        info(f"observer feed; region {region or 'not set (/observer region <airport code>)'}")
+        for name in self.config.get("on", []):
+            link = self.links.get(name)
+            print(f"   {name:<14} {link['state'] + ', ' + str(link['sent']) + ' packets sent' if link else 'waiting'}")
+        if not self.config.get("on"):
+            print("   off. /observer on <network> to start; /observer list for the networks")
+
+
 class Chat:
     def __init__(self, mc, log_file=DEFAULT_LOG_FILE):
         self.mc = mc
@@ -915,6 +1224,8 @@ class Chat:
         self.bot_on = self.settings.get("bot_on", False)          # walk-test auto-replies
         self.bot_allow = set(self.settings.get("bot_allow", []))  # public keys it answers
         self.bot_tests = []                                       # this session's results
+        self.map_web = None       # task serving the map page (/map web)
+        self.meshkit_links = {}   # name -> (time, link, repeaters), from MeshKit Bot on #test
         self.ack_last = {}        # #test sender -> time of last "N hops to ..." reply
         self.ack_sent = []        # times of the replies in the last hour
         self.link_changes = 0     # times the link to the companion dropped or came back
@@ -930,6 +1241,7 @@ class Chat:
         self._missed_seen = {}    # (key, channel) -> messages already sent to that person
         self._missed_lock = asyncio.Lock()
         self.bot_last = {}                                        # key -> time of last reply
+        self.observer = Observer(self)
         self.voice = Voice()
         self.voice_busy = False      # a voice recording is starting, running or being recognized
         self.voice_auto = self.settings.get("voice_auto", False)
@@ -1163,6 +1475,7 @@ class Chat:
         rtt = time.monotonic() - t0
         if ev is None or ev.type == EventType.ERROR:
             info(f"{YELLOW}{name}: no answer after {rtt:.1f}s (off, out of range, or busy)")
+            self.log("STAT", "ping", name, f"no answer after {rtt:.1f}s")
             return
         p = ev.payload
 
@@ -1375,7 +1688,7 @@ class Chat:
         """[(time, note, {name: (out_snr, in_snr, rssi)})] from the discover runs in the log."""
         runs = []
         try:
-            with open(self.log_file or DEFAULT_LOG_FILE, encoding="utf-8", errors="ignore") as f:
+            with open_log(self.log_file or DEFAULT_LOG_FILE) as f:
                 for line in f:
                     m = self.DISCOVER_LINE.match(line.rstrip("\n"))
                     if not m:
@@ -1543,7 +1856,7 @@ class Chat:
     def bot_command(text):
         """'stats' / 'help' if the message is one of the bot's commands ("Stats." counts)."""
         word = (text or "").strip().lower().strip(" .!?,")
-        return word if word in ("stats", "help", "ping", "trace", "report", "trend") else ("help" if (text or "").strip() == "?" else "")
+        return word if word in ("stats", "help", "ping", "trace", "report", "trend", "route") else ("help" if (text or "").strip() == "?" else "")
 
     async def bot_reply(self, sender, m, in_room=None):
         """Answer a walk-test message with how well it was heard, and record it."""
@@ -1560,9 +1873,9 @@ class Chat:
         if in_room and not text:
             return
         if text == "help":
-            await self.send_dm(sender, "[bot] Any msg = signal test. Also: stats = your summary, "
-                                       "ping = round-trip time, trace = signal at each repeater, "
-                                       "report = batteries, trend = drain")
+            await self.send_dm(sender, "[bot] Any msg = signal test. Also: stats = summary, "
+                                       "ping = round trip, trace = signal per repeater, "
+                                       "report = batteries, trend = drain, route = map")
             return
         if text == "report":
             await self.bot_report(sender)
@@ -1570,7 +1883,10 @@ class Chat:
         if text == "trend":
             await self.bot_trend(sender)
             return
-        if text in ("ping", "trace") and in_room:
+        if text == "route" and not in_room:
+            await self.send_dm(sender, self.bot_route_text(sender, m))
+            return
+        if text in ("ping", "trace", "route") and in_room:
             await self.send_dm(sender, f"[bot] send '{text}' to me privately, not in {in_room}")
             return
         if text == "stats" and in_room:              # a room post can't be measured: summary only
@@ -1953,6 +2269,8 @@ class Chat:
         return task
 
     async def shutdown(self):
+        self.observer.stop()
+        self.stop_map_web()
         pending = [t for t in self._bg_tasks if not t.done()]
         for t in pending:
             t.cancel()
@@ -2213,6 +2531,8 @@ class Chat:
         # The library fetches only one queued message at startup; drain the rest
         # (messages that arrived while no app was connected).
         await self.fetch_stored()
+        self.observer.start()
+        self.start_map_web()
 
     def link_state(self):
         """(up now?, changes so far): unequal before and after means the link dropped."""
@@ -2224,11 +2544,16 @@ class Chat:
         self.connected = True
         self.invalidate_ui()
         if was_down:
+            self.log_session("reconnected")
             info(f"{GREEN}{self.link} reconnected; syncing contacts and stored messages...")
             await self.mc.ensure_contacts(follow=True)
             n = await self.fetch_stored()
             if n:
                 info(f"{n} stored message{'s' if n != 1 else ''} fetched")
+
+    def log_session(self, what):
+        """Note when meshchat was and wasn't listening."""
+        self.log("STAT", "meshchat", self.companion_name(), f"{what} ({self.link}, version {VERSION})")
 
     async def on_disconnected(self, _event):
         self.link_changes += 1
@@ -2236,6 +2561,7 @@ class Chat:
         self.sessions.clear()
         self.invalidate_ui()
         info(f"{YELLOW}{self.link} disconnected; waiting to reconnect...")
+        self.log_session("disconnected")
 
     async def fetch_stored(self):
         """Fetch every message waiting on the companion; returns how many there were.
@@ -2352,6 +2678,8 @@ class Chat:
         """Remember raw adverts and DMs. Not async on purpose: the library then runs it
         before it handles the advert/message event that follows."""
         p = event.payload
+        self.log_packet(p)
+        self.observer.packet(p)
         if p.get("payload_typename") not in ("ADVERT", "TEXT_MSG"):
             return
         # later copies of a flood came by other repeaters; the node acted on the first one
@@ -2359,6 +2687,35 @@ class Chat:
             self._rx_packets[p["pkt_hash"]] = {**p, "used": False, "at": time.time()}
             while len(self._rx_packets) > self.RX_KEEP:
                 del self._rx_packets[next(iter(self._rx_packets))]
+
+    def log_packet(self, p):
+        """One JSON line per packet the radio heard, in packets.log next to the chat log (a
+        busy mesh would bury the chat log). A repeat of our own channel message, which shows
+        a repeater picked it up, is noted in the chat log too."""
+        if not self.log_file:
+            return
+        row = {"time": time.strftime("%Y-%m-%d %H:%M:%S")}
+        for k in ("route_typename", "payload_typename", "pkt_hash", "path_len", "path_hash_size",
+                  "path", "snr", "rssi", "transport_code", "chan_name", "adv_key", "payload_length"):
+            if p.get(k) not in (None, ""):
+                row[k] = p[k]
+        if p.get("pkt_payload"):
+            row["payload"] = p["pkt_payload"].hex()
+        try:
+            path = os.path.join(os.path.dirname(os.path.abspath(self.log_file)), "packets.log")
+            rotate_log(path, LOG_MAX["packets"])
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+        except (OSError, TypeError, ValueError):
+            pass
+        me = (self.mc.self_info or {}).get("name", "")
+        text = p.get("message") or ""
+        if me and p.get("payload_typename") == "GRP_TXT" and text.startswith(f"{me}: "):
+            hops = self.decode_hops(p.get("path", ""), (p.get("path_hash_size") or 1) - 1)
+            how = f"via {self.hop_name(hops[-1])}, path {self.full_path(hops)}" if hops else "direct"
+            self.log("STAT", "repeat", str(p.get("chan_name", "?")),
+                     f"{how}, SNR {p.get('snr')} RSSI {p.get('rssi')} | {text[len(me) + 2:]}")
 
     def packet_path(self, p):
         """Log text for how a raw packet reached us."""
@@ -2392,6 +2749,8 @@ class Chat:
                     and (not flood or p["path_len"] == n)
                     and ("SNR" not in m or p["snr"] == m["SNR"])):
                 p["used"] = True
+                if flood:
+                    m["route_heard"] = self.decode_hops(p["path"], p["path_hash_size"] - 1)
                 return self.packet_path(p)
         return self.path_missing(m)
 
@@ -2481,9 +2840,10 @@ class Chat:
         self.keep_message(idx, sender, body, m.get("sender_timestamp"))
         self._mark_unread(("ch", idx))
         self.notify(f"{sender} in {ch}", body, "mention" if mention else "channel")
+        self.note_meshkit(ch, sender, body)
         reply = self.test_ack(ch, sender, body, m)
         if reply:
-            self.spawn(self.send_test_ack(idx, reply))
+            self.spawn(self.send_test_ack(idx, reply, sender))
 
     # ---------- /ack: the customary "N hops to <place>" answer to a test on #test ----------
     ACK_EVERY = 600                  # seconds between replies to the same sender
@@ -2513,12 +2873,91 @@ class Chat:
         how = "direct" if n == 0 else f"{n} hop{'s' if n != 1 else ''}"
         return fit(f"@[{sender}] {how} to {place}")
 
-    async def send_test_ack(self, idx, text):
+    async def send_test_ack(self, idx, text, sender=""):
+        """Answer a test with the route link MeshKit's bot posts for it. Only MeshKit can make
+        those, and it answers about one test in four: with none in time, send `text` (N hops),
+        or nothing after /ack hops off."""
+        began = time.time()
+        if not self.settings.get("ack_hops", True):
+            text = ""
         await asyncio.sleep(3)                          # let the flood of the test die down
-        await self.send_channel(idx, text)
+        if self.settings.get("ack_link", True):
+            while time.time() - began < self.MESHKIT_WAIT:
+                when, url, _ = self.meshkit_links.get(sender, (0, "", 0))
+                if when >= began - 2:
+                    link = f"@[{sender}] route to MeshKit Bot: {url}"
+                    me = (self.mc.self_info or {}).get("name", "")
+                    # our name travels in the same 160 bytes; a cut link would be useless
+                    if len(link.encode()) <= min(MAX_BYTES, 158 - len(me.encode())):
+                        text = link
+                    await asyncio.sleep(2)              # let the bot's own post die down
+                    break
+                await asyncio.sleep(1)
+        if text:
+            self.show_sent(("ch", idx), text, "me (bot)")
+            await self.send_channel(idx, text)
+        else:                                           # not answered: doesn't use up the limits
+            when = self.ack_last.pop(sender, None)
+            if when in self.ack_sent:
+                self.ack_sent.remove(when)
+
+    def show_sent(self, target, text, who):
+        """Show a message not typed here: the bot's, or from the web page."""
+        kind, val = target
+        where = f"{MAGENTA}[{self.channels.get(val, f'ch{val}')}]{RESET} " if kind == "ch" else ""
+        self.show_message(target, f"{DIM}{stamp()}{RESET} {where}{BOLD}{who}{RESET}: {text}")
+
+    # ---------- route links made by MeshKit's bot (meshkit.app) ----------
+    MESHKIT_WAIT = 90                # seconds to wait for its answer to a test
+    MESHKIT_RE = re.compile(r"@\[(.+?)\] Heard you through (\d+) repeaters?\b.*?"
+                            r"(https://meshkit\.app/p/[A-Za-z0-9_-]+)")
+
+    def note_meshkit(self, ch, sender, body):
+        """Remember the link if this is MeshKit Bot's answer to someone's test."""
+        mt = self.MESHKIT_RE.search(body) if sender == "MeshKit Bot" and ch.lower() == "#test" else None
+        if mt:
+            self.meshkit_links[mt[1]] = (time.time(), mt[3], int(mt[2]))
+
+    def meshkit_link(self, name):
+        """(time, link, repeaters) of the latest link for this name, also from the log; or None."""
+        if name in self.meshkit_links:
+            return self.meshkit_links[name]
+        found = None
+        try:
+            with open_log(self.log_file or DEFAULT_LOG_FILE) as f:
+                for line in f:
+                    if "meshkit.app/p/" not in line or f"@[{name}]" not in line:
+                        continue
+                    mt = re.match(r"(\S+ \S+)\s+IN\s+#test\s+MeshKit Bot(?: direct| \d+ hops?)?: (.*)", line)
+                    got = self.MESHKIT_RE.search(mt[2]) if mt else None
+                    if got and got[1] == name:
+                        found = (time.mktime(time.strptime(mt[1], "%Y-%m-%d %H:%M:%S")), got[3], int(got[2]))
+        except (OSError, ValueError):
+            pass
+        return found if found and time.time() - found[0] < 90 * 86400 else None    # links expire
+
+    def bot_route_text(self, sender, m):
+        """Answer to a "route" DM: their MeshKit link, else the repeaters the DM came through."""
+        got = self.meshkit_link(sender["adv_name"])
+        if got:
+            when = time.strftime("%H:%M" if time.time() - got[0] < 43200 else "%b %d %H:%M", time.localtime(got[0]))
+            text = f"[bot] MeshKit Bot heard you through {got[2]} repeater{'s' if got[2] != 1 else ''} at {when}: {got[1]}"
+            return text if len(text.encode()) <= MAX_BYTES else f"[bot] {got[1]}"
+        hint = ". For a map link send test in #test, then route here"
+        hops = m.get("route_heard")
+        if hops is None:
+            head = "[bot] your message didn't list its repeaters"
+        elif not hops:
+            head = "[bot] I heard you direct"
+        else:
+            head = "[bot] you came via " + ">".join(self.hop_name(h) if "(" not in self.hop_name(h) else h for h in hops)
+        room = MAX_BYTES - len(hint.encode())
+        if len(head.encode()) > room:
+            head = fit(head, room - 3) + "..."
+        return head + hint
 
     def cmd_ack(self, arg):
-        """/ack [on <place> | off]"""
+        """/ack [on <place> | off | link on|off | hops on|off]"""
         words = arg.split()
         sub = words[0].lower() if words else ""
         if sub == "on" and len(words) > 1:
@@ -2527,11 +2966,24 @@ class Chat:
         elif sub == "off":
             self.settings.pop("ack_place", None)
             save_settings(self.settings)
+        elif sub in ("link", "hops") and len(words) == 2 and words[1].lower() in ("on", "off"):
+            self.settings[f"ack_{sub}"] = words[1].lower() == "on"
+            save_settings(self.settings)
         elif sub:
-            info("usage: /ack on <place> | off")
+            info("usage: /ack on <place> | off | link on|off | hops on|off")
             return
         place = self.settings.get("ack_place")
-        info(f"#test replies ON: @[sender] N hops to {place}" if place else "#test replies off")
+        link, hops = self.settings.get("ack_link", True), self.settings.get("ack_hops", True)
+        if not place or not (link or hops):
+            info("#test replies off" + ("" if not place else " (links and hops are both off)"))
+        elif not hops:
+            info(f"#test replies ON: only the sender's meshkit.app route link; no reply if MeshKit "
+                 f"doesn't make one within {self.MESHKIT_WAIT} s")
+        elif self.settings.get("ack_link", True):
+            info(f"#test replies ON: the sender's meshkit.app route link, or N hops to {place} "
+                 f"if MeshKit doesn't answer them within {self.MESHKIT_WAIT} s")
+        else:
+            info(f"#test replies ON: @[sender] N hops to {place}")
 
     # ---------- /channels keep: catch-up for people who missed channel messages ----------
     KEEP_COUNT = 50                  # messages kept per channel
@@ -2705,6 +3157,15 @@ class Chat:
             return "flood"
         return "direct" if n == 0 else f"{n} hop{'s' if n != 1 else ''}"
 
+    def log_node(self, c):
+        """The node behind an advert: its full key and the position it gave then."""
+        if not c or not c.get("public_key"):
+            return
+        pos = f"{c.get('adv_lat'):.6f},{c.get('adv_lon'):.6f}" if self.has_loc(c) else "none"
+        self.log("STAT", "node", c.get("adv_name", "?"),
+                 f"{CONTACT_TYPES.get(c.get('type'), '?')}, key {c['public_key']}, pos {pos}, "
+                 f"advert time {c.get('last_advert', 0)}")
+
     async def on_advert(self, event):
         key = event.payload.get("public_key", "")
         is_new = key not in self.mc.contacts
@@ -2714,6 +3175,7 @@ class Chat:
         c = self.mc.contacts.get(key)
         name = c["adv_name"] if c else key[:12]
         kind = CONTACT_TYPES.get(c["type"], "?") if c else "?"
+        self.log_node(c)
         if is_new:
             self.log("ADV", "new node", name, f"{kind}{arrived}")
             line = f"{DIM}{stamp()}{RESET} {YELLOW}{BOLD}~ NEW node: {name}{RESET} {DIM}({kind}"
@@ -2734,6 +3196,7 @@ class Chat:
               f"{name}{RESET} {DIM}({kind}){RESET}")
         arrived = self.advert_path(c.get("public_key", ""))
         self.log("ADV", "new (pending)", name, kind + (f"; heard {arrived}" if arrived else ""))
+        self.log_node(c)
 
     # ---------- /heard ----------
     @staticmethod
@@ -3095,6 +3558,7 @@ class Chat:
         payload, err = await self.run_trace(hops)
         if err:
             info(f"{YELLOW}trace: {err}")
+            self.log("STAT", "trace", target_c["adv_name"] if target_c else ",".join(hops), f"failed: {err}")
             return
         nodes = payload.get("path") or []
         if not nodes:
@@ -3586,6 +4050,13 @@ class Chat:
         return True, True
 
     async def get_status(self, c):
+        """A repeater's status as (status, None), or (None, why). Failures are logged too."""
+        st, err = await self._get_status(c)
+        if not st:
+            self.log("STAT", "health", c["adv_name"], f"no answer: {err or 'no status reply'}")
+        return st, err
+
+    async def _get_status(self, c):
         key = c["public_key"]
         was_cached = key in self.sessions
         ok, responded = await self.login(c, quiet=True)
@@ -3997,12 +4468,25 @@ class Chat:
         self.log("STAT", "bat", self.companion_name(), f"{mv} mV")
         return mv
 
+    async def log_radio_stats(self):
+        """Log this companion's noise floor and packet counters (local queries)."""
+        for label, query in (("noise", "get_stats_radio"), ("counters", "get_stats_packets")):
+            try:
+                ev = await getattr(self.mc.commands, query)()
+                if ev.type == EventType.ERROR:
+                    continue
+                values = ", ".join(f"{k} {v}" for k, v in ev.payload.items())
+            except Exception:
+                continue
+            self.log("STAT", label, self.companion_name(), values)
+
     async def companion_battery_logger(self):
         """Log the companion's battery every 15 minutes while connected (a local query,
         no mesh traffic), so /trend has readings for it."""
         while True:
             if self.connected:
                 await self.companion_battery()
+                await self.log_radio_stats()
             await asyncio.sleep(self.COMPANION_BAT_EVERY)
 
     def node_location(self, name):
@@ -4098,7 +4582,7 @@ class Chat:
         path = self.log_file or DEFAULT_LOG_FILE
         out = {}
         try:
-            with open(path, encoding="utf-8", errors="ignore") as f:
+            with open_log(path) as f:
                 for line in f:
                     mt = self.LOG_VOLT.match(line.rstrip("\n"))
                     if not mt:
@@ -4228,13 +4712,18 @@ class Chat:
  .dot{display:inline-block;width:11px;height:11px;border-radius:50%;margin-right:6px;vertical-align:-1px;border:2px solid #fff;box-shadow:0 0 0 1px #555}
  .line{display:inline-block;width:18px;height:3px;margin-right:6px;vertical-align:3px}
  .pop b{font-size:15px} .pop .k{color:#666;display:inline-block;width:78px}
+ #route{top:60px;right:10px;bottom:20px;width:270px;overflow:auto;display:none} #route ol{margin:0;padding-left:24px}
+ #route li{margin:6px 0} #route small{display:block;color:#666}
+ @media(max-width:850px){.routed #map{height:62%} #route{top:auto;left:0;right:0;bottom:0;width:auto;height:38%;border-radius:0} .routed #legend{display:none}}
  .missing{color:#666;font-size:12px;max-width:260px}
 </style></head><body><div id="map"></div>
 <div id="title" class="box"></div><div id="legend" class="box"></div>
+<div id="route" class="box"></div>
 <script>
 const D = __DATA__;
 const COL = {self:"#7c3aed", repeater:"#2563eb", room:"#ea580c", companion:"#16a34a", sensor:"#64748b"};
 const snrCol = s => s >= 5 ? "#16a34a" : s > 0 ? "#ca8a04" : "#dc2626";
+if (D.route) document.body.className = "routed";
 const map = L.map("map");
 // tile.openstreetmap.org and CARTO refuse pages opened from a file (Firefox); these allow it.
 // Default: OpenStreetMap France's server, current OpenStreetMap data (Esri's streets are older)
@@ -4261,7 +4750,7 @@ const ago = t => { if (!t) return "never"; const s = Date.now() / 1000 - t;
 // open on the neighborhood (within 15 km of this companion) when it has company there;
 // zoom out for the rest
 const me = D.nodes.find(n => n.kind === "self");
-const near = me ? D.nodes.filter(n => map.distance([me.lat, me.lon], [n.lat, n.lon]) < 15000) : [];
+const near = me && !D.route ? D.nodes.filter(n => map.distance([me.lat, me.lon], [n.lat, n.lon]) < 15000) : [];
 const shown = near.length > 1 && near.length < D.nodes.length ? near : D.nodes;
 const pts = shown.map(n => [n.lat, n.lon]).concat(D.walk.map(w => [w.lat, w.lon]));
 if (pts.length) map.fitBounds(pts, {padding: [60, 60], maxZoom: 18}); else map.setView([0, 0], 2);
@@ -4316,6 +4805,22 @@ for (const w of D.walk) {
   L.circleMarker([w.lat, w.lon], {radius: 5, color: "#000", weight: 1, fillColor: w.snr === null ? "#999" :
     snrCol(w.snr), fillOpacity: .9}).bindTooltip(el("span", "", `walk test ${w.time}: SNR ${w.snr ?? "?"}, ${w.hops}`)).addTo(map);
 }
+if (D.route) {
+  // solid: both ends placed for sure and next to each other; dashed: a guess, or a hop not shown
+  let last = -1;
+  D.route.forEach((s, i) => {
+    if (!s.pos) return;
+    if (last >= 0) {
+      const sure = last === i - 1 && s.sure && D.route[last].sure;
+      L.polyline([D.route[last].pos, s.pos], {color: "#f59e0b", weight: 4, opacity: .9, dashArray: sure ? null : "6 8"}).addTo(map);
+    }
+    last = i;
+  });
+  const box = document.getElementById("route"), ol = el("ol"); ol.start = 0; box.style.display = "block";
+  for (const s of D.route) { const li = el("li", "", s.name); li.append(el("small", "", s.note));
+    if (s.pos) { li.style.cursor = "pointer"; li.onclick = () => map.setView(s.pos, 13); } ol.append(li); }
+  box.append(ol, el("small", "missing", "dashed line: a guess, or repeaters in between that can't be placed"));
+}
 relabel();
 document.getElementById("title").textContent = D.title;
 const lg = document.getElementById("legend");
@@ -4342,6 +4847,13 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         """/map [repeaters]: every contact with a position (repeaters: only repeaters and
         rooms) on a map in the browser, like the app's map."""
         await self.mc.ensure_contacts(follow=True)
+        word, _, who = arg.strip().partition(" ")
+        if word.lower() == "route":
+            await self.map_route(who.strip())
+            return
+        if word.lower() == "web":
+            self.cmd_map_web(who.strip().lower())
+            return
         show_all = arg.strip().lower() not in ("repeaters", "repeater", "rooms", "infra")
         kinds = {1: "companion", 2: "repeater", 3: "room", 4: "sensor"}
         me = self.mc.self_info or {}
@@ -4376,7 +4888,7 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         # who hears whom: the latest /neighbors answer of each repeater, from the log
         latest = {}
         try:
-            with open(self.log_file or DEFAULT_LOG_FILE, encoding="utf-8", errors="ignore") as f:
+            with open_log(self.log_file or DEFAULT_LOG_FILE) as f:
                 for line in f:
                     mt = re.match(r"^(\S+ \S+)\s+STAT\s+neighbors\s+(.+?): (.*)$", line.rstrip("\n"))
                     if mt:
@@ -4421,13 +4933,7 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         data = {"title": f"Mesh map, {time.strftime('%b %d %H:%M')}: {shown} "
                          f"{'contacts' if show_all else 'repeaters and rooms'}",
                 "nodes": nodes, "links": links, "walk": walk, "missing": missing}
-        js = json.dumps(data).replace("</", "<\\/")            # can't close the <script> early
-        try:
-            fd = os.open(self.MAP_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # has positions
-            with open(fd, "w", encoding="utf-8") as f:
-                f.write(self.MAP_HTML.replace("__DATA__", js))
-        except OSError as e:
-            info(f"{RED}couldn't write the map: {e}")
+        if not self.write_map(data):
             return
         info(f"map of {shown} node{'s' if shown != 1 else ''}, {len(links)} link{'s' if len(links) != 1 else ''}"
              + (f", {len(walk)} walk tests" if walk else "") + f": {self.MAP_FILE}")
@@ -4436,6 +4942,176 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         if hidden:
             info(f"{DIM}{hidden} other contact{'s' if hidden != 1 else ''} keep{'s' if hidden == 1 else ''} "
                  f"their position private{RESET}")
+        await self.open_map()
+
+    @staticmethod
+    def logged_hops(text):
+        """Repeater codes from the path in a log line (full_path: "Name (code)", "code (A/B?)"
+        or "code"), first repeater first; None if it can't be read."""
+        found = re.findall(r"(?:^|,)(?:([0-9a-f]{2}|[0-9a-f]{4}|[0-9a-f]{6})(?= \(|,|$)|"
+                           r".*? \(([0-9a-f]{2}|[0-9a-f]{4}|[0-9a-f]{6})\)(?=,|$))", text)
+        codes = [a or b for a, b in found]
+        return codes if codes and len({len(c) for c in codes}) == 1 else None
+
+    def last_route(self, name=""):
+        """The latest logged message whose path is known: {when, who, where, text, hops}."""
+        found = last = None
+        want = name.lower()
+        try:
+            with open_log(self.log_file or DEFAULT_LOG_FILE) as f:
+                for line in f:
+                    mt = re.match(r"(\S+ \S+)\s+(IN|STAT)\s+(.*)", line.rstrip("\n"))
+                    if not mt:
+                        continue
+                    if mt[2] == "IN":
+                        last = re.match(r"(#.*?|DM)\s+(.+?)(?: direct| (\d+) hops?)(?: SNR \S+)?: (.*)", mt[3])
+                        continue
+                    heard = re.match(r"heard\s+(.+?): (?:#\S.*?|DM) (direct\b|via .*?, path (.*))", mt[3])
+                    if not heard or not last or not mt[3].startswith("heard") or last[2] != heard[1]:
+                        continue
+                    hops = [] if heard[2] == "direct" else self.logged_hops(heard[3])
+                    if hops is not None and len(hops) == int(last[3] or 0) and want in last[2].lower():
+                        found = {"when": mt[1], "who": last[2], "where": last[1], "text": last[4], "hops": hops}
+        except OSError:
+            pass
+        return found
+
+    def place_hops(self, hops, end):
+        """[(code, contact or None, sure, names)] for a path. A code several repeaters share is
+        given to the one nearest the next known point (`end`: this companion's position)."""
+        out, at = [], end
+        for h in reversed(hops):
+            cands = [c for c in self.mc.contacts.values()
+                     if c["public_key"].startswith(h) and c.get("type") in (2, 3)]
+            placed = [c for c in cands if self.has_loc(c)]
+            best = None
+            if placed:
+                best = min(placed, key=lambda c: self.distance_m(*at, c["adv_lat"], c["adv_lon"])) if at else \
+                    placed[0] if len(placed) == 1 else None
+            if best:
+                at = (best["adv_lat"], best["adv_lon"])
+            # one byte fits many repeaters, also ones that aren't in the contacts
+            out.append((h, best, len(cands) == 1 and len(h) > 2, [c["adv_name"] for c in cands]))
+        return out[::-1]
+
+    async def map_route(self, name):
+        """/map route [name]: draw the path of the latest message (from that name)."""
+        r = self.last_route(name)
+        if not r:
+            info(f"no message{f' from {name}' if name else ''} with a known path in the log")
+            return
+        me = self.mc.self_info or {}
+        here = (me["adv_lat"], me["adv_lon"]) if me.get("adv_lat") or me.get("adv_lon") else None
+        steps, nodes = [], []
+
+        def add(name_, kind, pos, key, sure=True, note=""):
+            steps.append({"name": name_, "sure": sure, "note": note, "pos": pos})
+            if pos and key not in {n["key"] for n in nodes}:
+                nodes.append({"key": key, "name": name_, "kind": kind, "lat": pos[0], "lon": pos[1]})
+        pos = lambda c: (c["adv_lat"], c["adv_lon"]) if c and self.has_loc(c) else None
+        senders = [c for c in self.mc.contacts.values() if c["adv_name"] == r["who"] and c.get("type") == 1]
+        src = pos(senders[0]) if len(senders) == 1 else None
+        add(r["who"], "companion", src, "from", note="sender" + ("" if src else ", position not known"))
+        for code, c, sure, names in self.place_hops(r["hops"], here):
+            label = c["adv_name"] if c else names[0] if len(names) == 1 else code
+            note = code + ("" if c else ", position not known" if names else ", not in your contacts")
+            others = [n for n in names if n != label]
+            if names and not sure:
+                note += ", a guess" + (f": could be {', '.join(others[:3])}" if others else "")
+            add(label, "repeater", pos(c), c["public_key"] if c else code, sure, note)
+        add(me.get("name", "this companion"), "self", here, "self",
+            note="received here" + ("" if here else ", set its position with /location"))
+        n = len(r["hops"])
+        how = "direct" if not n else f"{n} repeater{'s' if n != 1 else ''}"
+        print(f"   {r['who']} {r['where']} {r['when']}, {how}: {r['text'][:80]}")
+        for i, st in enumerate(steps):
+            print(f"   {i:>3} {st['name']}  {DIM}{st['note']}{RESET}")
+        if len(nodes) < 2:
+            info("not enough of these share their position to draw a route")
+            return
+        title = f"Route of {r['who']}'s message, {r['where']} {r['when']}: {how}"
+        if self.write_map({"title": title, "nodes": nodes, "links": [], "walk": [], "missing": [], "route": steps}):
+            info(f"route map: {sum(bool(s['pos']) for s in steps)} of {len(steps)} points placed: {self.MAP_FILE}")
+            await self.open_map()
+
+    def write_map(self, data):
+        js = json.dumps(data).replace("</", "<\\/")            # can't close the <script> early
+        try:
+            fd = os.open(self.MAP_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # has positions
+            with open(fd, "w", encoding="utf-8") as f:
+                f.write(self.MAP_HTML.replace("__DATA__", js))
+        except OSError as e:
+            info(f"{RED}couldn't write the map: {e}")
+            return False
+        return True
+
+    # ---------- /map web: the map page for your other computers ----------
+    MAP_PORT = 8093
+
+    @staticmethod
+    async def tailscale_ip():
+        """This computer's Tailscale address, or ''."""
+        try:
+            p = await asyncio.create_subprocess_exec("tailscale", "ip", "-4", stdout=asyncio.subprocess.PIPE,
+                                                     stderr=asyncio.subprocess.DEVNULL)
+            out = (await asyncio.wait_for(p.communicate(), 10))[0].decode().split()
+            return out[0] if p.returncode == 0 and out else ""
+        except (OSError, asyncio.TimeoutError):
+            return ""
+
+    def cmd_map_web(self, arg):
+        """/map web [on | off]"""
+        if arg in ("on", "off"):
+            self.settings["map_web"] = arg == "on"
+            save_settings(self.settings)
+            self.stop_map_web()
+            self.start_map_web()
+        elif arg:
+            info("usage: /map web on | off")
+            return
+        if not self.settings.get("map_web"):
+            info("web page off")
+        elif arg != "on":
+            info(f"web page on: {self.map_web_url or 'waiting for Tailscale'}")
+
+    map_web_url = ""
+
+    def start_map_web(self):
+        if self.settings.get("map_web") and self.map_web is None:
+            self.map_web = self.spawn(self.serve_map())
+
+    def stop_map_web(self):
+        if self.map_web is not None:
+            self.map_web.cancel()
+            self.map_web, self.map_web_url = None, ""
+
+    async def serve_map(self):
+        """Serve meshchat's web page (chats and map) on the Tailscale address only, and only to
+        this computer's owner: never on the local network or the internet."""
+        from meshchat_web import WebPage
+        page, told = WebPage(self), ""
+        while True:
+            ip = await self.tailscale_ip()
+            try:
+                if not ip:
+                    raise OSError("Tailscale isn't running")
+                if not await page.identify(ip, self.MAP_PORT):
+                    raise OSError("couldn't read your account from Tailscale")
+                server = await asyncio.start_server(page.request, ip, self.MAP_PORT)
+                break
+            except OSError as e:                         # e.g. Tailscale still starting after a boot
+                if str(e) != told:
+                    told = str(e)
+                    info(f"{YELLOW}web page: {e}; trying again every minute")
+                await asyncio.sleep(60)
+        self.map_web_url = f"http://{ip}:{self.MAP_PORT}/"
+        info(f"web page: {self.map_web_url} (only for devices with your own Tailscale login)")
+        async with server:
+            await server.serve_forever()
+
+    async def open_map(self):
+        if self.map_web_url:
+            info(f"on your other devices: reload {self.map_web_url}")
         if shutil.which("xdg-open"):
             try:
                 await asyncio.create_subprocess_exec("xdg-open", self.MAP_FILE,
@@ -4849,22 +5525,25 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
                 sub.unsubscribe()
 
             tries = f" after {attempts} attempt{'s' if attempts != 1 else ''}" if attempts > 1 else ""
+            route = "by flood" if flood else "along saved path"
+            code = acked.result() if acked.done() else None
+            rtt = (acked_at[0] - sent_at[code]) if code in sent_at and acked_at[0] else None
+            took = f", {rtt:.1f}s" if rtt is not None else ""
             if acked.done():
                 info(f"{GREEN}delivered to {name} ✓{tries}")
-                self.log("--", "DM", f"me -> {name}", f"(delivered{tries})")
+                self.log("--", "DM", f"me -> {name}", f"(delivered{tries}) {route}{took}")
             else:
                 info(f"{RED}no delivery confirmation from {name}{tries}{RESET}{YELLOW} "
                      "(it may still have arrived, or their companion is off)")
-                self.log("--", "DM", f"me -> {name}", f"(no delivery confirmation{tries})")
-            code = acked.result() if acked.done() else None
-            return {"delivered": acked.done(), "attempts": attempts, "flood": flood,
-                    "rtt": (acked_at[0] - sent_at[code]) if code in sent_at and acked_at[0] else None}
+                self.log("--", "DM", f"me -> {name}", f"(no delivery confirmation{tries}) {route}")
+            return {"delivered": acked.done(), "attempts": attempts, "flood": flood, "rtt": rtt}
 
     async def send_channel(self, idx, text):
         self.log("OUT", f"#{self.channels[idx].lstrip('#')}", "me", text)
         ev = await self.mc.commands.send_chan_msg(idx, text)
         if ev.type == EventType.ERROR:
             info(f"{RED}channel send failed: {ev.payload}")
+            self.log("--", f"#{self.channels[idx].lstrip('#')}", "me", f"(send failed: {ev.payload})")
         else:
             self.keep_message(idx, (self.mc.self_info or {}).get("name", "me"), text)
 
@@ -4955,7 +5634,7 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         return None
 
     def recent_log_lines(self, target=None, limit=15):
-        if not self.log_file or not os.path.exists(self.log_file):
+        if not self.log_file:
             return []
         needles = None
         if target is not None:
@@ -4972,7 +5651,7 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
                     else:
                         needles = (f" DM                 {cname}", f" DM                 me -> {cname}:")
         try:
-            with open(self.log_file, encoding="utf-8") as f:
+            with open_log(self.log_file) as f:
                 lines = [ln.rstrip("\n") for ln in f]
         except OSError:
             return []
@@ -4994,6 +5673,38 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             return
         for ln in lines:
             print(f"   {DIM}{ln}{RESET}")
+
+    FIND_SHOW = 30                   # matches shown by /find
+    find_draft = ""                  # what was being typed when Ctrl+F was pressed
+
+    def cmd_find(self, arg):
+        """/find <text>: the latest messages, in any chat, whose text or sender contains it."""
+        if not arg:
+            info("usage: /find <text>")
+            return
+        want, hits = re.compile(re.escape(arg), re.I), []
+        try:
+            with open_log(self.log_file or DEFAULT_LOG_FILE) as f:
+                for line in f:
+                    mt = re.match(r"\S+ \S+  (?:IN |OUT)  (.*)", line)     # messages only
+                    if mt and not mt[1].startswith("admin ") and want.search(mt[1]):
+                        hits.append(line.rstrip("\n"))
+        except OSError:
+            pass
+        for ln in hits[-self.FIND_SHOW:]:
+            print("   " + ln[:21] + want.sub(lambda x: f"{YELLOW}{BOLD}{x[0]}{RESET}", ln[21:]))
+        n = len(hits)
+        info(f"{n} message{'s' if n != 1 else ''} with '{arg}'"
+             + (f", latest {self.FIND_SHOW} shown" if n > self.FIND_SHOW else ""))
+
+    def find_key(self, buf):
+        """Ctrl+F: put /find in the input line, keeping what was there; again: put it back."""
+        if buf.text.startswith("/find"):
+            text, self.find_draft = self.find_draft, ""
+        else:
+            self.find_draft, text = buf.text, "/find "
+        buf.text = text
+        buf.cursor_position = len(text)
 
     def cmd_adverts(self, arg):
         if not arg:
@@ -5035,6 +5746,195 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         self.mc.pop_pending_contact(key)
         await self.mc.ensure_contacts(follow=True)
         info(f"{GREEN}added contact {c.get('adv_name', key[:12])}")
+
+    TRIM_DAYS = 7                    # /trim without a number
+
+    def trim_protected(self):
+        """A test of whether /trim must leave a contact alone: a favourite, one you have a
+        saved password for, exchanged private messages with, or set up for the bot or
+        reports, the current chat, and repeaters and rooms of this mesh (within range)."""
+        keys = set(self.bot_allow) | set(self.settings.get("report_to", []))
+        for target in (self.target, self.prev_target):
+            if target and target[0] == "dm":
+                keys.add(target[1])
+        talked = set()
+        try:
+            with open_log(self.log_file or DEFAULT_LOG_FILE) as f:
+                for line in f:
+                    if line[26:44].strip() == "DM":
+                        talked.add(line[45:])
+        except OSError:
+            pass
+        me = self.mc.self_info or {}
+        has_me = bool(me.get("adv_lat") or me.get("adv_lon"))
+
+        def keep(c):
+            name = c["adv_name"]
+            if c["public_key"] in keys or c.get("flags", 0) & 1 or self.has_saved_password(c):
+                return True
+            if any(t.startswith((f"me -> {name}:", f"{name}:", f"{name} SNR", f"{name} direct:"))
+                   or re.match(re.escape(name) + r" \d+ hops?\b", t) for t in talked):
+                return True
+            return bool(c.get("type") in (2, 3) and has_me and self.has_loc(c) and self.distance_m(
+                me["adv_lat"], me["adv_lon"], c["adv_lat"], c["adv_lon"]) < LOCAL_RADIUS_MI * METERS_PER_MILE)
+        return keep
+
+    async def cmd_observer(self, arg):
+        """/observer [list | region <code> | on <network> | off [network] | add ... | remove <name>]"""
+        words = arg.split()
+        sub = words[0].lower() if words else ""
+        obs, conf = self.observer, dict(self.settings.get("observer", {}))
+
+        def save():
+            self.settings["observer"] = conf
+            save_settings(self.settings)
+        if not sub:
+            obs.show()
+        elif sub == "list":
+            for name, net in {**OBSERVER_NETWORKS, **conf.get("custom", {})}.items():
+                print(f"   {name:<14} {DIM}{net['url']}{RESET}{'  on' if name in conf.get('on', []) else ''}")
+        elif sub == "region" and len(words) == 2:
+            code = words[1].upper()
+            if not re.fullmatch(r"[A-Z]{3}", code):
+                info("the region is the 3-letter code of the nearest big airport, e.g. CLT")
+                return
+            obs.stop()                                   # leaves the old region's topic properly
+            conf["region"] = code
+            save()
+            obs.start()
+            info(f"observer region {code}")
+        elif sub == "on" and len(words) == 2:
+            name = words[1].lower()
+            net = obs.network(name)
+            if not net:
+                info(f"no network '{name}'; /observer list shows them, /observer add adds one")
+                return
+            if not conf.get("region"):
+                info("first set your region: /observer region <airport code>, e.g. /observer region CLT")
+                return
+            if name not in conf.get("on", []):
+                info(f"{name} will get every packet this companion hears, as heard (texts stay encrypted, "
+                     "except on channels whose key is public), with its name and public key. Usually anyone can see it.")
+                if not await self._confirm(f"Start sending to {name}? (y/N) "):
+                    info("not started")
+                    return
+                conf["on"] = conf.get("on", []) + [name]
+                save()
+            obs.start()
+            info(f"observer {name}: connecting...")
+        elif sub == "off" and len(words) <= 2:
+            names = [words[1].lower()] if len(words) == 2 else list(conf.get("on", []))
+            for name in names:
+                obs.stop(name)
+            conf["on"] = [n for n in conf.get("on", []) if n not in names]
+            save()
+            info("observer off" if not conf["on"] else "observer still on: " + ", ".join(conf["on"]))
+        elif sub == "add" and len(words) in (3, 4):
+            name, url, user = words[1].lower(), words[2], words[3] if len(words) == 4 else ""
+            if not observer_url(url) or name in OBSERVER_NETWORKS:
+                info("usage: /observer add <new name> wss://host:port/path [token | <user>]   (or ws, mqtt, mqtts)")
+                return
+            net = {"url": url, "auth": "token" if user == "token" else "password" if user else "none"}
+            if net["auth"] == "password":
+                password = await self._prompt_password(f"Password for {user} on {name}: ")
+                if password is None:
+                    info("not added")
+                    return
+                net["user"] = user
+                self.passwords[f"observer:{name}"] = password
+                save_passwords(self.passwords)
+            obs.stop(name)
+            conf["custom"] = {**conf.get("custom", {}), name: net}
+            save()
+            obs.start()
+            info(f"added {name}; /observer on {name} to start")
+        elif sub == "remove" and len(words) == 2 and words[1].lower() in conf.get("custom", {}):
+            name = words[1].lower()
+            obs.stop(name)
+            conf["custom"] = {k: v for k, v in conf["custom"].items() if k != name}
+            conf["on"] = [n for n in conf.get("on", []) if n != name]
+            save()
+            if self.passwords.pop(f"observer:{name}", None) is not None:
+                save_passwords(self.passwords)
+            info(f"removed {name}")
+        else:
+            info("usage: /observer [list | region <code> | on <network> | off [network] | "
+                 "add <name> <url> [token | <user>] | remove <name>]")
+
+    async def cmd_trim(self, arg):
+        """/trim [days] | keep <count> | undo"""
+        words = arg.lower().split()
+        if words == ["undo"]:
+            await self.trim_undo()
+            return
+        count = None
+        days = self.TRIM_DAYS
+        if len(words) == 2 and words[0] == "keep" and words[1].isdigit():
+            count = int(words[1])
+        elif len(words) == 1 and words[0].isdigit() and int(words[0]) > 0:
+            days = int(words[0])
+        elif words:
+            info("usage: /trim [days]  |  /trim keep <count>  |  /trim undo")
+            return
+        await self.mc.ensure_contacts(follow=True)
+        keep = self.trim_protected()
+        spare = sorted((c for c in self.mc.contacts.values() if not keep(c)), key=self.last_heard)
+        if count is None:
+            gone = [c for c in spare if time.time() - self.last_heard(c) > days * 86400]
+            what = f"not heard for {days} days"
+        else:
+            gone = spare[:max(0, len(self.mc.contacts) - count)]
+            what = f"heard longest ago, to leave {count}"
+        total = len(self.mc.contacts)
+        if not gone:
+            info(f"nothing to trim: no unprotected contact {what} ({total} contacts, {len(spare)} unprotected)")
+            return
+        print(f"   {BOLD}{len(gone)} of {total} contacts, {what}:{RESET}")
+        print("   " + ", ".join(c["adv_name"] for c in gone))
+        if not await self._confirm(f"Remove these {len(gone)} contacts from this companion? [y/N] "):
+            info("nothing removed")
+            return
+        saved = os.path.join(CONFIG_DIR, "trimmed.json")
+        try:                                     # saved first, so /trim undo can bring them back
+            os.makedirs(CONFIG_DIR, exist_ok=True)
+            with open(saved, "w", encoding="utf-8") as f:
+                json.dump(gone, f)
+        except (OSError, TypeError) as e:
+            info(f"{RED}nothing removed: couldn't save the list for /trim undo ({e})")
+            return
+        removed = 0
+        for c in gone:
+            ev = await self.mc.commands.remove_contact(c)
+            if ev.type == EventType.ERROR:
+                info(f"{RED}failed to remove {c['adv_name']}: {ev.payload}")
+                continue
+            self.mc.contacts.pop(c["public_key"], None)
+            self.sessions.pop(c["public_key"], None)
+            self.log("STAT", "trim", c["adv_name"], f"removed, key {c['public_key']}")
+            removed += 1
+        self.invalidate_ui()
+        info(f"removed {removed} contacts; {len(self.mc.contacts)} left. /trim undo puts them back")
+
+    async def trim_undo(self):
+        """Add back what the last /trim removed."""
+        try:
+            with open(os.path.join(CONFIG_DIR, "trimmed.json"), encoding="utf-8") as f:
+                gone = json.load(f)
+        except (OSError, ValueError):
+            info("no trim to undo")
+            return
+        added = 0
+        for c in gone:
+            if c["public_key"] in self.mc.contacts:
+                continue
+            ev = await self.mc.commands.add_contact(c)
+            if ev.type == EventType.ERROR:
+                info(f"{RED}failed to add {c['adv_name']}: {ev.payload}")
+                continue
+            added += 1
+        await self.mc.ensure_contacts(follow=True)
+        self.invalidate_ui()
+        info(f"added back {added} contacts")
 
     async def cmd_remove(self, arg):
         c = self.find_contact(arg)
@@ -5277,12 +6177,18 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             elif cmd in ("/refresh", "/r"):
                 n = await self.fetch_stored()
                 info(f"{n} stored message{'s' if n != 1 else ''} fetched" if n else "no stored messages")
+            elif cmd == "/find":
+                self.cmd_find(arg)
             elif cmd == "/history":
                 self.cmd_history(arg)
             elif cmd in ("/showadverts", "/adverts"):    # /adverts: old name
                 self.cmd_adverts(arg)
             elif cmd == "/add":
                 await self.cmd_add(arg)
+            elif cmd == "/observer":
+                await self.cmd_observer(arg)
+            elif cmd == "/trim":
+                await self.cmd_trim(arg)
             elif cmd == "/remove" and arg:
                 await self.cmd_remove(arg)
             elif cmd == "/bat" and arg:
@@ -5917,6 +6823,7 @@ async def main():
             chat.link = "USB"
             report_usb_loss(mc, chat)
         await chat.load()
+        chat.log_session("started")
         await chat.sync_clock()
         chat.spawn(chat.check_update())             # once a day: is a newer version published?
         chat.spawn(chat.companion_battery_logger())  # companion battery every 15 min, for /trend
@@ -5935,6 +6842,9 @@ async def main():
         def _(event):
             chat.voice_toggle()
 
+        @kb.add("c-f")
+        def _(event):
+            chat.find_key(event.current_buffer)
 
         session = PromptSession(
             key_bindings=kb,
@@ -5955,7 +6865,8 @@ async def main():
         with patch_stdout(raw=True):
             while True:
                 try:
-                    line = await session.prompt_async(chat.prompt_text)
+                    draft, chat.find_draft = chat.find_draft, ""        # typed before Ctrl+F
+                    line = await session.prompt_async(chat.prompt_text, default=draft)
                 except (EOFError, KeyboardInterrupt):
                     break
                 try:
@@ -5965,6 +6876,8 @@ async def main():
                     info(f"{RED}error: {type(e).__name__}: {e}")
     finally:
         # Each step gets a few seconds; a stuck Bluetooth call must not block exiting.
+        if chat:
+            chat.log_session("stopped")
         steps = ([chat.shutdown()] if chat else []) + [mc.stop_auto_message_fetching(), mc.disconnect()]
         for step in steps:
             await bounded(step, 3)

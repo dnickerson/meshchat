@@ -61,6 +61,9 @@ class GuiChat(Chat):
         self.app.add(("dm", contact["public_key"]), self.mine(text))
         return await super().send_dm(contact, text)
 
+    def show_sent(self, target, text, who):
+        pass                                            # send_dm and send_channel show every message
+
     async def send_channel(self, idx, text):
         self.app.add(("ch", idx), self.mine(text))
         await super().send_channel(idx, text)
@@ -165,6 +168,65 @@ class App:
         self.view.tag_configure("2", foreground="#777777")
         self.view.tag_configure("1", font="TkHeadingFont")
         panes.add(right, weight=1)
+
+        self.find_bar = ttk.Frame(right)
+        self.find_text = tk.StringVar()
+        self.find_text.trace_add("write", lambda *_: self.find())
+        ttk.Label(self.find_bar, text="Find").pack(side="left")
+        self.find_entry = ttk.Entry(self.find_bar, textvariable=self.find_text)
+        self.find_entry.pack(side="left", fill="x", expand=True, padx=4)
+        self.find_count = ttk.Label(self.find_bar, text="", width=12)
+        self.find_count.pack(side="left")
+        for label, step in (("Older", -1), ("Newer", 1)):
+            ttk.Button(self.find_bar, text=label, width=6, command=lambda s=step: self.find(s)).pack(side="left")
+        ttk.Button(self.find_bar, text="Close", width=6, command=self.find_close).pack(side="left")
+        self.find_entry.bind("<Return>", lambda _: self.find(-1))
+        self.find_entry.bind("<Shift-Return>", lambda _: self.find(1))
+        self.find_entry.bind("<Escape>", lambda _: self.find_close())
+        self.root.bind_all("<Control-f>", self.find_open)
+        self.root.bind_all("<Control-F>", self.find_open)          # with Caps Lock on
+        self.view.tag_configure("found", background="#fff176")
+        self.view.tag_configure("found_here", background="#ff9800")
+
+    # ---------- find (Ctrl+F) ----------
+    def find_open(self, _event=None):
+        self.find_bar.pack(side="top", fill="x", pady=(0, 4), before=self.view)
+        self.find_entry.focus_set()
+        self.find_entry.selection_range(0, "end")
+        self.find()
+        return "break"
+
+    def find_close(self):
+        self.find_bar.pack_forget()
+        for tag in ("found", "found_here"):
+            self.view.tag_remove(tag, "1.0", "end")
+        self.entry.focus_set()
+
+    def find(self, step=0):
+        """Mark every match in the open chat; step -1/1 goes to the next older/newer one."""
+        here = self.view.tag_ranges("found_here")
+        for tag in ("found", "found_here"):
+            self.view.tag_remove(tag, "1.0", "end")
+        text, hits, at = self.find_text.get(), [], "1.0"
+        size = tk.IntVar()
+        while text:
+            at = self.view.search(text, at, stopindex="end", nocase=True, count=size)
+            if not at or not size.get():
+                break
+            end = f"{at}+{size.get()}c"
+            self.view.tag_add("found", at, end)
+            hits.append((at, end))
+            at = self.view.index(end)
+        if not hits:
+            self.find_count.configure(text="no match" if text else "")
+            return
+        i = len(hits) - 1                                # start at the newest
+        if step and here:
+            old = [n for n, (a, _) in enumerate(hits) if self.view.compare(a, "==", here[0])]
+            i = (old[0] + step) % len(hits) if old else i
+        self.view.tag_add("found_here", *hits[i])
+        self.view.see(hits[i][0])
+        self.find_count.configure(text=f"{i + 1} of {len(hits)}")
 
     # ---------- message views ----------
     def buffer(self, target):
@@ -419,6 +481,7 @@ class App:
         self.buffers.clear()
         self.chat = chat
         await chat.load()
+        chat.log_session("started")
         await chat.sync_clock()
         chat.spawn(chat.companion_battery_logger())
         chat.spawn(chat.auto_health_loop())
@@ -448,6 +511,8 @@ class App:
             await asyncio.sleep(0.03)
         starting.cancel()
         self.root.withdraw()
+        if self.chat:
+            self.chat.log_session("stopped")
         steps = [self.chat.shutdown()] if self.chat else []
         if self.mc:
             steps += [self.mc.stop_auto_message_fetching(), self.mc.disconnect()]
