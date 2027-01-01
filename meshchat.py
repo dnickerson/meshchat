@@ -38,9 +38,10 @@ Contacts
   /channels add #name | remove <name>
                      join or leave a hashtag channel (e.g. /channels add #test)
   /channels keep [#name [off]]
-                     keep the last 50 messages of a hashtag channel, so that anyone can
-                     send this companion "missed <name>" and privately get up to 10 they
-                     haven't been sent yet (once per 10 min each; no name: list; saved)
+                     keep the last 50 messages of a hashtag channel, so that people can
+                     catch up: "missed" posted there, or sent to this companion, gets
+                     them up to 10 they haven't been sent yet; "missed 5" the last 5 (up
+                     to 20). Answered privately, once per 10 min each (no name: list; saved)
   /manage <name> [action]
                      everything about a contact: type, position and distance, last
                      advert, hops away, routes, public key. Actions: ping, telemetry,
@@ -2842,7 +2843,7 @@ class Chat:
             self._mark_unread(("dm", sender["public_key"]))
             wanted = self.missed_request(m["text"]) if sender.get("type") == 1 else None
             if wanted:
-                self.spawn(self.send_missed(sender, wanted, m.get("sender_timestamp")))
+                self.spawn(self.send_missed(sender, *wanted, m.get("sender_timestamp")))
             elif self.bot_on and sender["public_key"] in self.bot_allow:
                 self.spawn(self.bot_reply(sender, m))
 
@@ -2863,7 +2864,11 @@ class Chat:
                           f"{CYAN}{BOLD}{sender}{RESET}{DIM}{self.hops(m)}{RESET}: {body}")
         self.log("IN", f"#{ch.lstrip('#')}", f"{sender}{self.hops(m)}", body)
         self.log("STAT", "heard", sender, f"#{ch.lstrip('#')} {heard or self.path_missing(m)}")
-        self.keep_message(idx, sender, body, m.get("sender_timestamp"))
+        wanted = self.missed_request(body, ch.lower()) if sender not in ("?", me) else None
+        if wanted:
+            self.spawn(self.missed_in_channel(idx, sender, *wanted, m.get("sender_timestamp")))
+        else:
+            self.keep_message(idx, sender, body, m.get("sender_timestamp"))
         self._mark_unread(("ch", idx))
         self.notify(f"{sender} in {ch}", body, "mention" if mention else "channel")
         self.note_meshkit(ch, sender, body)
@@ -3016,7 +3021,8 @@ class Chat:
 
     # ---------- /channels keep: catch-up for people who missed channel messages ----------
     KEEP_COUNT = 50                  # messages kept per channel
-    MISSED_MAX = 10                  # messages sent per request
+    MISSED_MAX = 10                  # messages sent for a plain "missed"
+    MISSED_MOST = 20                 # the most anyone can ask for with "missed <n>"
     MISSED_EVERY = 600               # seconds between requests by the same person
     MISSED_PER_HOUR = 12             # requests answered per hour, everyone together
 
@@ -3063,20 +3069,50 @@ class Chat:
         except OSError as e:
             info(f"{YELLOW}couldn't save the kept messages: {e}")
 
-    def missed_request(self, text):
-        """The kept channel a private "missed [channel]" asks for, "?" if it has to be named
-        (or isn't kept), or None if the message is something else ("missed you!")."""
+    def missed_request(self, text, channel=None):
+        """(kept channel, how many or None for the new ones) that "missed [channel] [n]" asks
+        for, sent privately or posted in `channel`. The channel is "?" if it has to be named (or
+        isn't kept). None if the message is something else ("missed you!")."""
         words = (text or "").strip().lower().rstrip(" .!?").split()
         kept = self.kept_channels()
-        if not kept or not words or words[0] != "missed" or len(words) > 2:
+        if not kept or not words or words[0] != "missed" or (channel and channel not in kept):
             return None
-        if len(words) == 1:
-            return kept[0] if len(kept) == 1 else "?"
-        name = "#" + words[1].lstrip("#")
-        return name if name in kept else "?" if words[1].startswith("#") else None
+        words, count = words[1:], None
+        if words and re.fullmatch(r"[0-9]{1,4}", words[-1]) and "#" + words[-1] not in kept:
+            count = max(1, min(self.MISSED_MOST, int(words.pop())))
+        if len(words) > 1:
+            return None
+        if not words:
+            return channel or (kept[0] if len(kept) == 1 else "?"), count
+        name = "#" + words[0].lstrip("#")
+        if channel:                                      # only that channel's own messages there
+            return (name, count) if name == channel else None
+        return (name, count) if name in kept else ("?", count) if words[0].startswith("#") else None
 
-    async def send_missed(self, person, channel, sent=None):
-        """Privately send someone the kept messages they haven't been sent yet."""
+    async def missed_in_channel(self, idx, name, channel, count, sent=None):
+        """Answer a "missed" posted in the channel, privately, so the channel stays quiet."""
+        if not self.is_open_channel(idx):
+            return
+        await self.mc.ensure_contacts(follow=True)
+        people = [c for c in self.mc.contacts.values() if c.get("type") == 1 and c["adv_name"] == name]
+        if people:
+            person = max(people, key=self.last_heard)
+            await asyncio.sleep(3)                       # let the flood of the request die down
+            await self.send_missed(person, channel, count, sent)
+            return
+        now = time.time()
+        self._missed_times = [t for t in self._missed_times if now - t < 3600]
+        if sent and 600 < now - sent < 7 * 86400 or now - self._missed_listed.get(name, 0) < self.MISSED_EVERY \
+                or len(self._missed_times) >= self.MISSED_PER_HOUR:
+            return
+        self._missed_listed[name] = now
+        self._missed_times.append(now)
+        text = fit(f"@[{name}] I can't message you yet: send a flood advert, then ask again")
+        self.show_sent(("ch", idx), text, "me (bot)")
+        await self.send_channel(idx, text)
+
+    async def send_missed(self, person, channel, count=None, sent=None):
+        """Privately send someone the kept messages they haven't been sent yet, or the last `count`."""
         now, key = time.time(), person["public_key"]
         if sent and 600 < now - sent < 7 * 86400:        # asked long ago (we were offline)
             return
@@ -3103,21 +3139,22 @@ class Chat:
             kept = list(self.load_kept().get(channel, []))
             seen = self._missed_seen.setdefault((key, channel), [])
             seen[:] = [e for e in seen if e in kept]
-            new = [e for e in kept if e not in seen and e[1] != person["adv_name"]]
+            new = [e for e in kept if (count or e not in seen) and e[1] != person["adv_name"]]
             if not new:
                 await self.send_dm(person, f"[bot] {channel}: nothing new")
                 return
-            older = len(new) - self.MISSED_MAX
-            new = new[-self.MISSED_MAX:]
+            older = 0 if count else len(new) - self.MISSED_MAX
+            new = new[-(count or self.MISSED_MAX):]
             head = f"[bot] {channel}, last {len(new)}" + (f" ({older} older not sent)" if older > 0 else "") + ": "
             sent_count = 0
             for post, complete in self.missed_posts(head, new):
+                self.show_sent(("dm", key), post, f"me (bot) -> {person['adv_name']}")
                 res = await self.send_dm(person, post) or {}
                 if not res.get("delivered"):             # out of reach: don't waste airtime
                     self._missed_asked[key] = (time.time() - self.MISSED_EVERY + 60, False)   # retry in 1 min
                     info(f"{YELLOW}{person['adv_name']} didn't confirm; stopped sending missed messages")
                     return
-                seen += new[sent_count:complete]         # only what they confirmed
+                seen += [e for e in new[sent_count:complete] if e not in seen]    # only what they confirmed
                 sent_count = complete
 
     @staticmethod
@@ -3148,7 +3185,7 @@ class Chat:
         kept = self.kept_channels()
         if not words:
             info("kept channels: " + (", ".join(kept) or "none") +
-                 '. Anyone can send this companion "missed <channel>" to catch up')
+                 '. To catch up, anyone can post "missed" or "missed 5" there, or send it to this companion')
             return
         name = "#" + words[0].lstrip("#").lower()
         if len(words) > 1:
@@ -3176,8 +3213,8 @@ class Chat:
         if name not in kept:
             self.settings["keep_channels"] = kept + [name]
             save_settings(self.settings)
-        info(f'keeping the last {self.KEEP_COUNT} messages of {name} from now on. Anyone can send this '
-             f'companion a private message "missed {name[1:]}" to catch up')
+        info(f'keeping the last {self.KEEP_COUNT} messages of {name} from now on. To catch up, anyone can '
+             f'post "missed" or "missed 5" there, or send this companion a private "missed {name[1:]}"')
 
     @staticmethod
     def route(c):
