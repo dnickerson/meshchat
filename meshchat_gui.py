@@ -20,7 +20,8 @@ ANSI = re.compile(r"\x1b\[([0-9;]*)m")
 COLORS = {"31": "#c62828", "32": "#2e7d32", "33": "#a66300", "34": "#1565c0",
           "35": "#8e24aa", "36": "#00838f"}
 MAX_LINES = 2000
-NOT_HERE = {"/split": "the window has its own chat list, so there is no split pane",
+NOT_HERE = {"/spell": "spell check works only in the terminal version",
+            "/split": "the window has its own chat list, so there is no split pane",
             "/update": "update the window version by replacing meshchat.py and meshchat_gui.py"}
 
 
@@ -75,7 +76,7 @@ class GuiChat(Chat):
         return answer
 
     async def _confirm(self, question):
-        return await self.app.dialog(question.replace("(y/N)", "").strip(), yes_no=True) == "y"
+        return await self.app.dialog(re.sub(r"(?i)[(\[]y/n[)\]]", "", question).strip(), yes_no=True) == "y"
 
     async def _prompt_password(self, label):
         return await self.app.dialog(label, secret=True)
@@ -256,10 +257,11 @@ class App:
         if chat.target in self.rows:
             self.list.selection_set(self.rows.index(chat.target))
         name = (chat.mc.self_info or {}).get("name", "?")
-        self.status.configure(text=f"{name}: {chat.link} " + ("connected" if chat.connected else "DISCONNECTED")
-                                   + ("  |  bot on" if chat.bot_on else ""))
+        state = "connected" if chat.connected else "DISCONNECTED"
+        self.status.configure(text=self.safe(f"{name}: {chat.link} {state}" + ("  |  bot on" if chat.bot_on else "")))
         self.prompt.configure(text=self.safe(chat.prompt_text()) if chat.target or chat.admin_key
                               else "commands >")
+        self.count_bytes()
 
     def pick(self, _event):
         chosen = self.list.curselection()
@@ -353,7 +355,7 @@ class App:
         value = tk.StringVar(value=last or (ports[0][0] if ports else ""))
         box = ttk.Combobox(win, textvariable=value, values=[p for p, _ in ports], width=44)
         box.pack(padx=10)
-        ttk.Label(win, text="\n".join(f"{p}: {d}" for p, d in ports) or "no USB serial device found",
+        ttk.Label(win, text=self.safe("\n".join(f"{p}: {d}" for p, d in ports)) or "no USB serial device found",
                   padding=10).pack()
 
         def finish(result):
@@ -451,6 +453,10 @@ class App:
             steps += [self.mc.stop_auto_message_fetching(), self.mc.disconnect()]
         for step in steps:
             await meshchat.bounded(step, 3)
+        address = getattr(self, "address", None)
+        if self.mc and address and not is_port(address) and sys.platform.startswith("linux"):
+            mac = await meshchat.bt_mac_for(address)
+            await meshchat.bounded(meshchat.bt_release(mac), 8)     # make sure the link is gone
 
 
 def main():

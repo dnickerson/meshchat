@@ -916,6 +916,7 @@ class Chat:
         self.bot_allow = set(self.settings.get("bot_allow", []))  # public keys it answers
         self.bot_tests = []                                       # this session's results
         self.ack_last = {}        # #test sender -> time of last "N hops to ..." reply
+        self.ack_sent = []        # times of the replies in the last hour
         self.link_changes = 0     # times the link to the companion dropped or came back
         self.report_pending = set()   # keys of people whose "report" is being prepared
         self.speller = Speller()
@@ -2504,9 +2505,11 @@ class Chat:
         if n is None or not 0 <= n < 255 or 120 < now - sent < 2 * 86400:   # unknown hops, or old
             return None
         self.ack_last = {k: t for k, t in self.ack_last.items() if now - t < 3600}
-        if now - self.ack_last.get(sender, 0) < self.ACK_EVERY or len(self.ack_last) >= self.ACK_PER_HOUR:
+        self.ack_sent = [t for t in self.ack_sent if now - t < 3600]
+        if now - self.ack_last.get(sender, 0) < self.ACK_EVERY or len(self.ack_sent) >= self.ACK_PER_HOUR:
             return None
         self.ack_last[sender] = now
+        self.ack_sent.append(now)
         how = "direct" if n == 0 else f"{n} hop{'s' if n != 1 else ''}"
         return fit(f"@[{sender}] {how} to {place}")
 
@@ -3825,6 +3828,10 @@ class Chat:
             c = self.find_contact(arg)
             if not c:
                 return
+            if c.get("type") not in (1, 3):
+                info(f"{c['adv_name']} is a {CONTACT_TYPES.get(c.get('type'), 'node')}; it can't read "
+                     "messages (choose a person or a room)")
+                return
             if c["public_key"] not in keys:
                 keys.append(c["public_key"])
         if arg:
@@ -4510,11 +4517,11 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
                 print(f"      {self.trend_text(n, tr)}")
         return rows
 
-    def trend_posts(self, rows):
+    def trend_posts(self, rows, tag=""):
         """trend_rows() as short messages."""
         if len(rows) == 1:
-            return [fit(f"Battery trend {time.strftime('%b %d')}: " + self.trend_text(*rows[0]))]
-        return self.pack_posts(f"Battery trend {time.strftime('%b %d %H:%M')}: ",
+            return [fit(f"{tag}Battery trend {time.strftime('%b %d')}: " + self.trend_text(*rows[0]))]
+        return self.pack_posts(f"{tag}Battery trend {time.strftime('%b %d %H:%M')}: ",
                                [self.trend_text(n, tr, short=True) for n, tr in rows])
 
     async def bot_trend(self, sender):
@@ -4524,8 +4531,8 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         if not rows:
             await self.send_dm(sender, "[bot] trend: not enough battery readings yet")
             return
-        for post in self.trend_posts(rows):
-            await self.send_dm(sender, "[bot] " + post if len(("[bot] " + post).encode()) <= MAX_BYTES else post)
+        for post in self.trend_posts(rows, "[bot] "):
+            await self.send_dm(sender, post)
 
     AUTO_HEALTH_AFTER_SUNSET = 60 * 60                   # seconds: panels give nothing by then
     AUTO_HEALTH_BEFORE_SUNRISE = 45 * 60
@@ -5034,14 +5041,9 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         if not c:
             return
         name, key = c["adv_name"], c["public_key"]
-        if self.prompt_session is not None:
-            try:
-                ans = await self.ask(f"Remove contact '{name}'? [y/N] ")
-            except (EOFError, KeyboardInterrupt):
-                return
-            if ans.strip().lower() not in ("y", "yes"):
-                info("cancelled")
-                return
+        if not await self._confirm(f"Remove contact '{name}'? [y/N] "):
+            info("cancelled")
+            return
         ev = await self.mc.commands.remove_contact(c)
         if ev.type == EventType.ERROR:
             info(f"{RED}failed to remove {name}: {ev.payload}")
@@ -5669,8 +5671,31 @@ async def scan_for_mac(address, timeout=10):
     return d.address.upper() if d else None
 
 
+_instance_lock = None
+
+
+def take_instance_lock():
+    """Windows has no /proc to look through: hold a lock on a file instead. False if another
+    meshchat holds it; the system releases it when a program ends."""
+    global _instance_lock
+    if _instance_lock is None:
+        import msvcrt
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        f = open(os.path.join(CONFIG_DIR, "lock"), "a")
+        try:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            f.close()
+            return False
+        _instance_lock = f
+    return True
+
+
 def other_meshchat_running():
     """True if another meshchat process is running (it may be using the companion's link)."""
+    if sys.platform == "win32":
+        return not take_instance_lock()
     me = {os.getpid()}
     if FROZEN:                       # the packaged program runs as a child of its own launcher
         me.add(os.getppid())
@@ -5690,7 +5715,7 @@ def other_meshchat_running():
         names = [os.path.basename(a.decode(errors="replace")) for a in args[:2]]
         if names and names[0] == "meshchat":
             return True
-        if len(names) > 1 and names[0].startswith("python") and names[1] in ("meshchat", "meshchat.py"):
+        if len(names) > 1 and names[0].startswith("python") and names[1] in ("meshchat", "meshchat.py", "meshchat_gui.py"):
             return True
     return False
 
@@ -5711,16 +5736,16 @@ async def bt_release(mac):
 async def connect(address):
     """Connect directly; if that fails, clear a leftover Bluetooth link or scan for the
     device (by address or name), then retry."""
+    if other_meshchat_running():
+        info(f"{YELLOW}another meshchat is already running; it may be connected to this companion "
+             "(a companion accepts one connection). Quit it first.")
+        return None
     if await bt_release(await bt_mac_for(address)):   # leftover link from a killed run
         info("cleared a leftover Bluetooth connection to the companion")
     try:
         return await MeshCore.create_ble(address, only_error=True, auto_reconnect=True)
     except Exception:
         pass
-    if other_meshchat_running():
-        info(f"{YELLOW}another meshchat is already running; it may be connected to this companion "
-             "(a companion accepts one connection). Quit it first.")
-        return None
     if await bt_release(await bt_mac_for(address)):
         info("cleared a leftover Bluetooth connection to the companion; retrying...")
         try:
