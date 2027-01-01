@@ -558,7 +558,7 @@ class RepeaterPanel:
         self.app, self.busy, self.by_label = app, False, {}
         self.win = win = tk.Toplevel(app.root)
         win.title("Repeaters")
-        win.geometry("900x600")
+        win.geometry("940x600")
         win.protocol("WM_DELETE_WINDOW", win.withdraw)   # keeps its text for the next time
         self.buttons = []
 
@@ -693,11 +693,11 @@ class RepeaterPanel:
             b.state(["disabled"])
         try:
             password = None
+            question = chat.check_question(c, check) if line is None else chat.panel_question(c, line)
+            if question and await self.app.dialog(question, yes_no=True, parent=self.win) != "y":
+                self.show("cancelled; not sent")
+                return
             if line is not None:
-                question = chat.panel_question(c, line)
-                if question and await self.app.dialog(question, yes_no=True, parent=self.win) != "y":
-                    self.show("cancelled; not sent")
-                    return
                 if ask_password or chat.panel_needs_password(c):
                     password = await self.app.dialog(f"Admin password for {name} (saved once it works):",
                                                      secret=True, parent=self.win)

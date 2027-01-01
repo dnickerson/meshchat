@@ -269,9 +269,9 @@ class WebPage:
         if check is None:
             if chat.panel_needs_password(c):             # passwords are never typed into the page
                 raise Refused("400 Bad Request", f"no saved password: use /admin {c['adv_name']} in meshchat once")
-            question = chat.panel_question(c, line)
-            if question and data.get("sure") != question:
-                return {"ask": question}
+        question = chat.panel_question(c, line) if check is None else chat.check_question(c, check)
+        if question and data.get("sure") != question:
+            return {"ask": question}
         if self.busy:
             raise Refused("409 Conflict", "still waiting for the last command; not sent")
         self.busy, out = True, []

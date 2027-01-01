@@ -62,7 +62,7 @@ It asks for the serial port (for example `COM5` or `/dev/ttyACM0`) or the Blueto
 of the companion. Quit the terminal version first: the radio takes one program at a time.
 
 The Repeaters button (or a right-click on a repeater in the list) opens its controls: status,
-neighbors, telemetry, ping, advert, clock, GPS, reboot, and reading or changing settings.
+neighbors, telemetry, ping, altitude, advert, clock, GPS, reboot, and reading or changing settings.
 Commands need the repeater's admin password, and anything that changes it asks first.
 
 ## Web page

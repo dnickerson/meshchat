@@ -107,6 +107,14 @@ Repeaters and rooms
                      whether its adverts include it (needs admin). wait: check
                      every 30 s until it has a fix; setloc: save the GPS position
                      (only with a fix); advert prefs: adverts send the saved position
+  /altitude <name> [ground [<feet>]]
+                     how high its GPS says it is, in feet above sea level, and above the
+                     ground once that is known. ground: look up the ground's height there
+                     (asks first: sends its position to the US Geological Survey), or
+                     type it in feet
+  /altitude correction [<feet>]
+                     added to every GPS altitude. Many GPS receivers don't measure from sea
+                     level; to find it, take a node whose height you know (saved)
   /admin <name> [password]
                      the repeater's own command line (get tx, clock sync, advert ...);
                      the password is saved once it works. /done to leave.
@@ -238,6 +246,7 @@ CONTACT_SORTS = ("name", "distance", "hops")    # /contacts <sort>
 CONTACT_TYPES = {1: "chat", 2: "repeater", 3: "room", 4: "sensor"}
 TXT_CLI_DATA = 1                        # message type a repeater uses for command-line replies
 MAX_CHANNELS = 40
+FEET = 0.3048                    # metres
 ADMIN_REPLY_TIMEOUT = 8.0
 METERS_PER_MILE = 1609.344
 LOCAL_RADIUS_MI = 6.2     # /health, /report and the automatic checks: repeaters this close are "this mesh"
@@ -249,12 +258,12 @@ COMMANDS = ["/to", "/ch", "/back", "/contacts", "/channels", "/flood", "/retries
             "/refresh", "/history", "/find", "/split", "/showadverts", "/heard", "/info", "/analyze",
             "/trace", "/bestpath", "/path",
             "/add", "/remove", "/trim", "/bat", "/health", "/admin", "/room", "/done",
-            "/manage", "/ping", "/telemetry", "/location", "/neighbors", "/gps", "/discover",
+            "/manage", "/ping", "/telemetry", "/location", "/neighbors", "/gps", "/altitude", "/discover",
             "/advert", "/notify", "/spell", "/bot", "/ack", "/report", "/trend", "/map", "/observer", "/companion", "/pubkey", "/voice", "/update", "/version", "/help", "/quit"]
 # a short line starting with one of these is probably a command typed without its "/"
 COMMAND_WORDS = {c[1:] for c in COMMANDS} | {"q", "exit", "r", "h", "adverts", "settings"}
 CONTACT_ARG_CMDS = {"/manage", "/pubkey", "/ping", "/telemetry", "/to", "/heard", "/info", "/remove", "/trace", "/bestpath", "/path"}
-REPEATER_ARG_CMDS = {"/bat", "/health", "/admin", "/room", "/neighbors", "/gps"}  # complete repeater/room names
+REPEATER_ARG_CMDS = {"/bat", "/health", "/admin", "/room", "/neighbors", "/gps", "/altitude"}  # complete repeater/room names
 ADMIN_COMMANDS = [
     "ver", "clock", "clock sync", "advert", "neighbors", "gps", "gps off", "gps setloc",
     "get tx", "get radio", "get repeat", "get advert.interval", "get flood.advert.interval",
@@ -1520,7 +1529,7 @@ class Chat:
                 lat, lon = v.get("latitude", v.get("lat")), v.get("longitude", v.get("lon"))
                 text = f"{lat:.6f}, {lon:.6f}"
                 if v.get("altitude") is not None:
-                    text += f", {v['altitude']} m altitude"
+                    text += f", {v['altitude']} m ({v['altitude'] / FEET:.0f} ft) altitude"
                 if me.get("adv_lat") or me.get("adv_lon"):
                     d = self.distance_m(me["adv_lat"], me["adv_lon"], lat, lon)
                     text += f"  ({distance_text(d)}" + \
@@ -4119,9 +4128,10 @@ class Chat:
 
     # ---------- repeater panels (window version and web page) ----------
     PANEL_CHECKS = (("Status", "status"), ("Neighbors", "neighbors"), ("Telemetry", "telemetry"),
-                    ("Ping", "ping"), ("Details", "details"))
+                    ("Ping", "ping"), ("Details", "details"), ("Altitude", "altitude"),
+                    ("Ground height", "ground"))
     PANEL_LINES = (("Send advert", "advert"), ("Sync clock", "clock sync"), ("Clock", "clock"),
-                   ("Firmware", "ver"), ("GPS", "gps"), ("Reboot", "reboot"))
+                   ("Firmware", "ver"), ("GPS", "gps"), ("GPS on", "gps on"), ("GPS off", "gps off"), ("Reboot", "reboot"))
     PANEL_SETTINGS = (("name", "its name on the mesh"), ("tx", "transmit power, dBm"),
                       ("radio", "MHz,kHz,SF,CR; then reboot"), ("repeat", "on or off"),
                       ("advert.interval", "minutes between nearby adverts, 0 = off"),
@@ -4148,6 +4158,13 @@ class Chat:
         return f"Send '{line}' to {name}?" + (
             " A wrong value can cut it off, so that only someone at the repeater can fix it." if risky else "")
 
+    def check_question(self, c, check):
+        """What to ask before this check, or None."""
+        if check == "ground":
+            return (f"Look up the height of the ground under {c['adv_name']}? "
+                    "This sends its position to the US Geological Survey.")
+        return None
+
     def panel_needs_password(self, c):
         return not self.has_saved_password(c) and not self.sessions.get(c["public_key"], {}).get("admin")
 
@@ -4162,7 +4179,8 @@ class Chat:
                 name = c["adv_name"]
                 await {"status": lambda: self.cmd_health(name), "neighbors": lambda: self.cmd_neighbors(name),
                        "telemetry": lambda: self.telemetry(c), "ping": lambda: self.ping(c),
-                       "details": lambda: self.show_contact(c)}[check]()
+                       "details": lambda: self.show_contact(c), "altitude": lambda: self.altitude(c),
+                       "ground": lambda: self.find_ground(c)}[check]()
             else:
                 await self.panel_line(c, line, password)
         except Exception as e:
@@ -4206,6 +4224,119 @@ class Chat:
             info(f"{YELLOW}no answer from {name}" + ("" if self.HARMLESS.fullmatch(line) and line != "advert" else
                  ": it may still have done it, so check before repeating"))
             return
+
+    # ---------- altitude ----------
+    async def cmd_altitude(self, arg):
+        words = arg.split()
+        if words[:1] == ["correction"]:
+            if len(words) > 1:
+                feet = self.feet(words[1])
+                if feet is None:
+                    info("usage: /altitude correction <feet>   e.g. /altitude correction 100")
+                    return
+                self.settings["altitude_correction"] = feet
+                save_settings(self.settings)
+            info(f"{self.settings.get('altitude_correction', 0):+g} ft is added to every GPS altitude")
+            return
+        feet, ground = None, False
+        if len(words) > 2 and words[-2].lower() == "ground":
+            feet, ground, words = self.feet(words[-1]), True, words[:-2]
+            if feet is None:
+                info("usage: /altitude <name> ground <feet>")
+                return
+        elif len(words) > 1 and words[-1].lower() == "ground":
+            ground, words = True, words[:-1]
+        targets = self.repeaters_matching(" ".join(words)) if words else []
+        if len(targets) != 1:
+            info("matches: " + ", ".join(c["adv_name"] for c in targets) if targets else
+                 "usage: /altitude <repeater> [ground [<feet>]]")
+            return
+        c = targets[0]
+        if not ground:
+            await self.altitude(c)
+        elif feet is not None:
+            self.save_ground(c, feet, "typed in")
+        elif await self._confirm(self.check_question(c, "ground") + " [y/N] "):
+            await self.find_ground(c)
+
+    @staticmethod
+    def feet(text):
+        try:
+            v = float(text)
+        except ValueError:
+            return None
+        return v if -2000 < v < 30000 else None          # (nan fails this too)
+
+    def save_ground(self, c, feet, source):
+        self.settings.setdefault("ground", {})[c["public_key"]] = {
+            "ft": round(feet), "lat": c.get("adv_lat", 0), "lon": c.get("adv_lon", 0), "source": source}
+        save_settings(self.settings)
+        info(f"the ground at {c['adv_name']} is {feet:.0f} ft above sea level ({source}; saved)")
+
+    async def find_ground(self, c):
+        """Ask the US Geological Survey how high the ground is at c's position."""
+        if not self.has_loc(c):
+            info(f"{YELLOW}{c['adv_name']} doesn't share its position")
+            return
+        url = ("https://epqs.nationalmap.gov/v1/json?units=Feet&wkid=4326&includeDate=false"
+               f"&x={c['adv_lon']:.6f}&y={c['adv_lat']:.6f}")
+        try:
+            feet = self.feet(json.loads(await asyncio.to_thread(self.fetch_ground, url))["value"])
+        except (OSError, ValueError, KeyError, TypeError):
+            feet = None
+        if feet is None:
+            info(f"{YELLOW}no ground height: the survey didn't answer, or doesn't cover that place. "
+                 f"You can type it: /altitude {c['adv_name']} ground <feet>")
+            return
+        self.save_ground(c, feet, "US Geological Survey")
+
+    @staticmethod
+    def fetch_ground(url):
+        import urllib.request
+        req = urllib.request.Request(url, headers={"User-Agent": "meshchat"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.read(10000)
+
+    async def altitude(self, c):
+        """A repeater's GPS altitude in feet, and its height above the ground if that is known."""
+        name, key = c["adv_name"], c["public_key"]
+        ok, responded = await self.login(c, quiet=True, require_admin=True)
+        if not ok:
+            info(f"{YELLOW}{name}: " + ("login refused" if responded else "no answer to login"))
+            return
+        info(f"asking {name} for its altitude...")
+        items = await self.mc.commands.req_telemetry_sync(c, min_timeout=10)
+        if items is None:
+            info(f"{YELLOW}{name}: no answer (out of range or busy); try again")
+            return
+        raw = next((i["value"]["altitude"] for i in items if isinstance(i.get("value"), dict)
+                    and i["value"].get("altitude")), None)
+        if raw is None:
+            if not self.sessions.get(key, {}).get("admin"):
+                info(f"{YELLOW}{name} tells its altitude only to an admin: /admin {name} <password> once")
+                return
+            reply = await self.repeater_cli(c, "gps", timeout=self.PANEL_TIMEOUT)
+            info(f"{YELLOW}{name} has no altitude to give; its GPS: {reply or 'no answer'}{RESET}. It needs the GPS "
+                 "on (gps on) and a fix, which can take several minutes")
+            return
+        fix = self.settings.get("altitude_correction", 0)
+        feet = raw / FEET + fix
+        print(f"   {BOLD}{name}{RESET}: about {feet:.0f} ft above sea level (MSL)")
+        print(f"   {DIM}GPS reading {raw / FEET:.0f} ft ({raw:g} m)"
+              + (f", correction {fix:+g} ft" if fix else ", no correction set") + RESET)
+        ground = self.settings.get("ground", {}).get(key)
+        moved = ground and self.has_loc(c) and self.distance_m(
+            ground["lat"], ground["lon"], c["adv_lat"], c["adv_lon"]) > 50
+        if ground and not moved:
+            up = feet - ground["ft"]
+            print(f"   about {up:.0f} ft above the ground (AGL); ground {ground['ft']} ft, {ground['source']}")
+            if up < 0:
+                info(f"{YELLOW}that is underground, so the GPS reading needs a correction: /altitude correction")
+        else:
+            info("height above ground: " + ("it has moved, so look up the ground again" if moved else
+                 "the ground's height isn't known yet") + f" (Ground height, or /altitude {name} ground)")
+        print(f"   {DIM}one GPS reading is often off by 30 to 50 ft{RESET}")
+        self.log("STAT", "altitude", name, f"GPS {raw:g} m, {feet:.0f} ft MSL with correction {fix:+g} ft")
 
     @staticmethod
     def gps_fix(reply):
@@ -6339,6 +6470,8 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
                     await self.telemetry()
             elif cmd in ("/neighbors", "/neighbours"):
                 await self.cmd_neighbors(arg)
+            elif cmd == "/altitude":
+                await self.cmd_altitude(arg)
             elif cmd == "/gps":
                 await self.cmd_repeater_gps(arg)
             elif cmd == "/discover":
