@@ -126,6 +126,7 @@ class App:
                                ("My public key", "/pubkey"), ("Help", "/help")):
             ttk.Button(bar, text=label, command=lambda c=command: self.run(c)).pack(side="left", padx=2)
         ttk.Button(bar, text="Repeaters", command=self.open_repeaters).pack(side="left", padx=2)
+        ttk.Button(bar, text="Reset path", command=self.reset_path).pack(side="left", padx=2)
         self.status = ttk.Label(bar, text="not connected")
         self.status.pack(side="right")
 
@@ -202,6 +203,16 @@ class App:
         if self.panel is None:
             self.panel = RepeaterPanel(self)
         self.panel.open(contact or self.chat.current_dm_contact())
+
+    def reset_path(self):
+        """Forget the route to the person or room whose chat is open."""
+        if not self.chat:
+            return
+        c = self.chat.current_dm_contact()
+        if c:
+            self.chat.spawn(self.chat.reset_route(c))
+        else:
+            meshchat.info("open the chat of a person or room first; for a repeater use Repeaters, Reset path")
 
     def right_click(self, event):
         """Right-click on a repeater or room in the list opens its controls."""

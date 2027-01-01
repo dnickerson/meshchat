@@ -1480,16 +1480,26 @@ class Chat:
             else:
                 info(f"{RED}export failed: {ev.payload}")
         elif action == "reset":
-            ev = await self.mc.commands.reset_path(c)
-            if ev.type != EventType.ERROR:
-                c["out_path"], c["out_path_len"] = "", -1
-                info(f"{c['adv_name']}: route forgotten; the next message floods and finds a new one")
-            else:
-                info(f"{RED}reset failed: {ev.payload}")
+            await self.reset_route(c)
         elif action == "remove":
             await self.handle(f"/remove {c['adv_name']}")
         else:
             info("actions: " + ", ".join(self.MANAGE_ACTIONS))
+
+    async def reset_route(self, c):
+        """Forget the saved route to a contact (in this companion; nothing is transmitted)."""
+        n, was = c.get("out_path_len", -1), ""
+        if n is not None and n >= 0:
+            was = " (it was " + (" → ".join(self.path_names(c.get("out_path", ""), c.get("out_path_hash_mode")))
+                                 if n else "direct") + ")"
+        ev = await self.mc.commands.reset_path(c)
+        if ev.type == EventType.ERROR:
+            info(f"{RED}{c['adv_name']}: reset failed: {ev.payload}")
+            return False
+        c["out_path"], c["out_path_len"] = "", -1
+        self.invalidate_ui()
+        info(f"{c['adv_name']}: route forgotten{was}; the next message floods and finds a new one")
+        return True
 
     async def ping(self, c):
         """Round trip to a contact by path discovery: time, hops each way, and routes."""
@@ -4166,7 +4176,7 @@ class Chat:
     # ---------- repeater panels (window version and web page) ----------
     PANEL_CHECKS = (("Status", "status"), ("Neighbors", "neighbors"), ("Telemetry", "telemetry"),
                     ("Ping", "ping"), ("Details", "details"), ("Altitude", "altitude"),
-                    ("Ground height", "ground"))
+                    ("Ground height", "ground"), ("Reset path", "reset"))
     PANEL_LINES = (("Send advert", "advert"), ("Sync clock", "clock sync"), ("Clock", "clock"),
                    ("Firmware", "ver"), ("GPS", "gps"), ("GPS on", "gps on"), ("GPS off", "gps off"), ("Reboot", "reboot"))
     PANEL_SETTINGS = (("name", "its name on the mesh"), ("tx", "transmit power, dBm"),
@@ -4217,7 +4227,7 @@ class Chat:
                 await {"status": lambda: self.cmd_health(name), "neighbors": lambda: self.cmd_neighbors(name),
                        "telemetry": lambda: self.telemetry(c), "ping": lambda: self.ping(c),
                        "details": lambda: self.show_contact(c), "altitude": lambda: self.altitude(c),
-                       "ground": lambda: self.find_ground(c)}[check]()
+                       "ground": lambda: self.find_ground(c), "reset": lambda: self.reset_route(c)}[check]()
             else:
                 await self.panel_line(c, line, password)
         except Exception as e:

@@ -229,6 +229,8 @@ class WebPage:
             return self.reply(self.send(data.get("chat", ""), data.get("text", ""), data.get("reply", "")))
         if path == "/api/repeater":
             return self.reply(await self.repeater(data))
+        if path == "/api/path":
+            return self.reply(await self.reset_path(data.get("chat", "")))
         if path == "/api/map":
             return self.reply(await self.draw(data.get("route")))
         raise Refused("404 Not Found", "not found")
@@ -285,7 +287,7 @@ class WebPage:
         for c in sorted(chat.mc.contacts.values(), key=lambda c: c["adv_name"].lower()):
             if c.get("type") in (1, 3):                  # the ones that take messages
                 rows.append({"id": f"dm-{c['public_key']}", "name": c["adv_name"], "max": self.limit("dm"),
-                             "kind": CONTACT_TYPES[c["type"]], "recent": c["adv_name"] in last,
+                             "kind": CONTACT_TYPES[c["type"]], "recent": c["adv_name"] in last, "route": chat.route(c),
                              "last": last.get(c["adv_name"], "")})
         return {"me": (chat.mc.self_info or {}).get("name", "?"), "connected": bool(chat.connected),
                 "link": chat.link, "bot": bool(chat.bot_on), "chats": rows}
@@ -316,6 +318,17 @@ class WebPage:
             self.chat.show_sent(("dm", to["public_key"]), text, f"me (web) -> {to['adv_name']}")
             self.chat.spawn(self.chat.send_dm(to, text))
         return {"ok": True}
+
+    async def reset_path(self, chat_id):
+        kind, c, _ = self.target(chat_id)
+        if kind != "dm":
+            raise Refused("400 Bad Request", "a channel has no path")
+        if not self.chat.connected:
+            raise Refused("503 Service Unavailable", "the radio is disconnected")
+        out = []
+        await self.chat.panel_run(c, out.append, check="reset")
+        text = re.sub(r"\x1b\[[0-9;]*m", "", " ".join(out))
+        return {"text": re.sub(r"^\d\d:\d\d \* ", "", text)}
 
     async def repeater(self, data):
         """Run {"node", "check"} or {"node", "line", "sure"}; {"ask": question} first if it needs a yes."""
@@ -379,7 +392,7 @@ button{cursor:pointer}button:focus-visible,input:focus-visible{outline:2px solid
 .day{color:var(--dim);font-size:12px;text-align:center;margin:10px 0}
 .replies{margin:0 0 7px 8px;padding-left:12px;border-left:3px solid var(--line)}.thread{margin-bottom:12px}.more{color:var(--dim);font-size:12px;margin-bottom:6px}
 #order{display:flex;gap:6px;padding:6px 12px;border-bottom:1px solid var(--line)}#order button{padding:3px 10px;font-size:13px}#order button[aria-pressed=true]{background:var(--on)}
-#order[hidden],#answer[hidden]{display:none}#answer{display:flex;gap:8px;align-items:center;padding:6px 12px 0;color:var(--dim);font-size:13px}#answer span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#order [hidden],#answer[hidden]{display:none}#route{flex:1;color:var(--dim);font-size:13px;align-self:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#answer{display:flex;gap:8px;align-items:center;padding:6px 12px 0;color:var(--dim);font-size:13px}#answer span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 form{display:flex;gap:8px;padding:8px 12px;border-top:1px solid var(--line);align-items:center}form input{flex:1}
 #count{color:var(--dim);font-size:12px;white-space:nowrap}#count.over{color:var(--bad);font-weight:700}#error{color:var(--bad);padding:0 14px 6px}#error:empty{display:none}
 #map,#reps{display:flex;flex-direction:column;border-left:1px solid var(--line);min-height:0;min-width:0}#map div{display:flex;gap:8px;padding:8px}iframe{flex:1;border:0;background:#fff}
@@ -393,7 +406,7 @@ body[data-tab=list] nav,body[data-tab=chat] #chat,body[data-tab=map] #map,body[d
 <header><strong id="me">meshchat</strong><span id="status">connecting...</span>
 <span id="tabs"><button data-tab="list">Chats</button><button data-tab="chat">Messages</button><button data-tab="map">Map</button><button data-tab="reps">Repeaters</button></span></header>
 <nav><input id="search" type="search" placeholder="Search contacts" aria-label="Search contacts"><div id="list"></div></nav>
-<section id="chat"><div id="order"><button id="threads">Threads</button><button id="bytime">By time</button></div>
+<section id="chat"><div id="order"><button id="threads">Threads</button><button id="bytime">By time</button><span id="route"></span><button id="reset">Reset path</button></div>
 <div id="log" aria-live="polite"></div><div id="error" role="alert"></div>
 <div id="answer" hidden><span></span><button id="noanswer">Cancel</button></div>
 <form id="form"><input id="text" autocomplete="off" aria-label="Message"><span id="count"></span><button>Send</button></form></section>
@@ -460,7 +473,7 @@ function show(rows) {
   const key = open + threads + unfolded.size + rows.length + (rows.length ? rows[rows.length - 1].time + rows[rows.length - 1].text : ""); if (key === drawn) return;
   const log = $("log"), end = !drawn || log.scrollHeight - log.scrollTop - log.clientHeight < 60; drawn = key; last = rows;
   const out = [], use = threads && grouped(); let day = "";
-  $("order").hidden = !grouped(); $("threads").setAttribute("aria-pressed", threads); $("bytime").setAttribute("aria-pressed", !threads);
+  $("threads").hidden = $("bytime").hidden = !grouped(); $("threads").setAttribute("aria-pressed", threads); $("bytime").setAttribute("aria-pressed", !threads);
   for (const t of use ? inThreads(rows) : rows.map(r => ({first: r, rest: [], last: r.time}))) {
     const d = t.last.split(" ")[0]; if (d !== day) { day = d; out.push(el("div", "day", d)); }
     if (!t.rest.length) { out.push(line(t.first, d)); continue; }
@@ -470,6 +483,10 @@ function show(rows) {
   }
   log.replaceChildren(...out); if (end) log.scrollTop = log.scrollHeight;
 }
+function route() { const c = current(), dm = Boolean(c && c.kind !== "channel"); $("reset").hidden = !dm; $("route").textContent = dm ? "Path: " + (c.route === "flood" ? "none saved (floods)" : c.route) : ""; }
+$("reset").onclick = async () => { const c = current(), b = $("reset"); if (!c) return; b.disabled = true; $("error").textContent = "";
+  try { const r = await api("/api/path", {chat: c.id}); await refresh(); if (c.id === open) $("route").textContent = r.text; $("route").title = r.text; }
+  catch (e) { $("error").textContent = e.message; } b.disabled = false; };
 const order = t => { threads = t; localStorage.order = t ? "threads" : "time"; drawn = ""; show(last); };
 $("threads").onclick = () => order(true); $("bytime").onclick = () => order(false);
 function answer() { const r = answering[open]; $("answer").hidden = !r; if (r) $("answer").firstElementChild.textContent = `Replying to ${r.name}: ${r.text}`; count(); }
@@ -484,7 +501,7 @@ async function refresh() {
     if (!current()) open = state.chats.length ? state.chats[0].id : "";
     $("me").textContent = state.me; $("status").className = state.connected ? "" : "off";
     $("status").textContent = state.connected ? state.link + " connected" + (state.bot ? " | bot on" : "") : "radio disconnected";
-    const c = current(), at = open; $("text").placeholder = c ? "Message " + c.name : "";
+    route(); const c = current(), at = open; $("text").placeholder = c ? "Message " + c.name : "";
     if (c) { const rows = await api("/api/messages?chat=" + at); if (at === open) show(rows);
       if (!document.hidden) seen[at] = c.last; }
     list(); localStorage.seen = JSON.stringify(seen);
