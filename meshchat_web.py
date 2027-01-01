@@ -3,6 +3,7 @@
 Served only on this computer's Tailscale address, and only to devices signed in to Tailscale
 with the same account as this computer, because the page can send messages."""
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -90,8 +91,66 @@ class Messages:
         return self.rows
 
 
+class Replies:
+    """Which message each one answers. The mesh doesn't say: a reply just starts with "@[name]", so
+    it goes to that person's latest message before it. For replies written on the page it is known."""
+    KEEP, MAX_AGE = 500, 86400
+
+    def __init__(self, chat):
+        self.chat, self.sent = chat, None                # sent: [[chat, text, time, message id], ...]
+        self.path = os.path.join(os.path.dirname(chat.kept_file()), "web_replies.json")
+
+    def load(self):
+        if self.sent is None:
+            try:
+                with open(self.path, encoding="utf-8") as f:
+                    self.sent = json.load(f)
+            except (OSError, ValueError):
+                self.sent = []
+        return self.sent
+
+    def remember(self, label, text, parent):
+        self.sent = (self.load() + [[label, text, int(time.time()), parent]])[-self.KEEP:]
+        try:
+            with os.fdopen(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+                json.dump(self.sent, f)
+        except OSError as e:
+            meshchat.info(f"web page: couldn't save which message that answers: {e}")
+
+    def threaded(self, rows):
+        """The rows of one chat with "id", "name" (to answer) and, for an answer, "to" (an id)."""
+        me = (self.chat.mc.self_info or {}).get("name", "")
+        out, ids, latest, mine = [], set(), {}, None
+        for r in rows:
+            r = dict(r, id=hashlib.sha1(f"{r['time']}|{r['who']}|{r['text']}".encode()).hexdigest()[:12])
+            when = time.mktime(time.strptime(r["time"], "%Y-%m-%d %H:%M:%S"))
+            if r["kind"] == "note":                      # "(delivered)" belongs to what was sent
+                if mine:
+                    r["to"] = mine
+                out.append(r)
+                continue
+            r["name"] = me if r["kind"] == "out" else re.sub(r" (?:direct|\d+ hops?)$", "", r["who"])
+            known = next((p for label, text, at, p in reversed(self.load()) if r["kind"] == "out" and p in ids
+                          and text == r["text"] and label == r["chat"] and abs(at - when) < 120), None)
+            if known:
+                r["to"] = known
+            elif "@[" in r["text"]:
+                named = [(r["text"].find(f"@[{n}]"), i, at) for n, (i, at) in latest.items() if f"@[{n}]" in r["text"]]
+                if named:
+                    _, i, at = min(named)
+                    if when - at < self.MAX_AGE:
+                        r["to"] = i
+            latest[r["name"]] = (r["id"], when)
+            ids.add(r["id"])
+            if r["kind"] == "out":
+                mine = r["id"]
+            out.append(r)
+        return out
+
+
 class WebPage:
     def __init__(self, chat):
+        self.replies = Replies(chat)
         self.chat, self.messages = chat, Messages(chat)
         self.owner, self.hosts, self.known = None, set(), {}
         self.busy = False                                # one repeater command at a time
@@ -167,7 +226,7 @@ class WebPage:
         if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
             raise Refused("400 Bad Request", "bad request")
         if path == "/api/send":
-            return self.reply(self.send(data.get("chat", ""), data.get("text", "")))
+            return self.reply(self.send(data.get("chat", ""), data.get("text", ""), data.get("reply", "")))
         if path == "/api/repeater":
             return self.reply(await self.repeater(data))
         if path == "/api/map":
@@ -200,7 +259,7 @@ class WebPage:
                                "checks": chat.PANEL_CHECKS, "lines": chat.PANEL_LINES, "settings": chat.PANEL_SETTINGS})
         if path == "/api/messages":
             _, _, label = self.target(query.removeprefix("chat="))
-            return self.reply([r for r in self.messages.update() if r["chat"] == label][-300:])
+            return self.reply(self.replies.threaded([r for r in self.messages.update() if r["chat"] == label][-300:]))
         raise Refused("404 Not Found", "not found")
 
     def target(self, chat_id):
@@ -235,8 +294,8 @@ class WebPage:
         me = (self.chat.mc.self_info or {}).get("name", "")
         return meshchat.MAX_BYTES - (len(f"{me}: ".encode()) if kind == "ch" else 0)
 
-    def send(self, chat_id, text):
-        kind, to, _ = self.target(chat_id)
+    def send(self, chat_id, text, answers=""):
+        kind, to, label = self.target(chat_id)
         text = " ".join(text.split())
         if not text:
             raise Refused("400 Bad Request", "nothing to send")
@@ -248,6 +307,8 @@ class WebPage:
             raise Refused("503 Service Unavailable", "the radio is disconnected; not sent")
         if kind == "dm" and to.get("type") == 3 and to["public_key"] not in self.chat.sessions:
             raise Refused("400 Bad Request", "log in to this room in meshchat first (/room); not sent")
+        if re.fullmatch(r"[0-9a-f]{12}", answers):
+            self.replies.remember(label, text, answers)
         if kind == "ch":
             self.chat.show_sent(("ch", to), text, "me (web)")
             self.chat.spawn(self.chat.send_channel(to, text))
@@ -316,6 +377,9 @@ button{cursor:pointer}button:focus-visible,input:focus-visible{outline:2px solid
 .m{margin:0 0 7px;overflow-wrap:anywhere}.m time{color:var(--dim);font-size:12px;margin-right:6px}.m b{color:var(--name)}.m.out b{color:var(--accent)}
 .m.note{color:var(--dim);font-size:13px}.m a{color:var(--accent)}.m button{padding:0 6px;font-size:12px;color:var(--dim);margin-left:6px}
 .day{color:var(--dim);font-size:12px;text-align:center;margin:10px 0}
+.replies{margin:0 0 7px 8px;padding-left:12px;border-left:3px solid var(--line)}.thread{margin-bottom:12px}.more{color:var(--dim);font-size:12px;margin-bottom:6px}
+#order{display:flex;gap:6px;padding:6px 12px;border-bottom:1px solid var(--line)}#order button{padding:3px 10px;font-size:13px}#order button[aria-pressed=true]{background:var(--on)}
+#order[hidden],#answer[hidden]{display:none}#answer{display:flex;gap:8px;align-items:center;padding:6px 12px 0;color:var(--dim);font-size:13px}#answer span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 form{display:flex;gap:8px;padding:8px 12px;border-top:1px solid var(--line);align-items:center}form input{flex:1}
 #count{color:var(--dim);font-size:12px;white-space:nowrap}#count.over{color:var(--bad);font-weight:700}#error{color:var(--bad);padding:0 14px 6px}#error:empty{display:none}
 #map,#reps{display:flex;flex-direction:column;border-left:1px solid var(--line);min-height:0;min-width:0}#map div{display:flex;gap:8px;padding:8px}iframe{flex:1;border:0;background:#fff}
@@ -329,7 +393,9 @@ body[data-tab=list] nav,body[data-tab=chat] #chat,body[data-tab=map] #map,body[d
 <header><strong id="me">meshchat</strong><span id="status">connecting...</span>
 <span id="tabs"><button data-tab="list">Chats</button><button data-tab="chat">Messages</button><button data-tab="map">Map</button><button data-tab="reps">Repeaters</button></span></header>
 <nav><input id="search" type="search" placeholder="Search contacts" aria-label="Search contacts"><div id="list"></div></nav>
-<section id="chat"><div id="log" aria-live="polite"></div><div id="error" role="alert"></div>
+<section id="chat"><div id="order"><button id="threads">Threads</button><button id="bytime">By time</button></div>
+<div id="log" aria-live="polite"></div><div id="error" role="alert"></div>
+<div id="answer" hidden><span></span><button id="noanswer">Cancel</button></div>
 <form id="form"><input id="text" autocomplete="off" aria-label="Message"><span id="count"></span><button>Send</button></form></section>
 <section id="map"><div><button id="latest">Latest route</button><button id="everyone">All contacts</button></div>
 <iframe title="Map" src="/map"></iframe></section>
@@ -359,7 +425,7 @@ function list() {
     if (!(c.id in seen)) seen[c.id] = c.last;                       // everything before the first visit counts as read
     const b = el("button", (c.id === open ? "on " : "") + (c.last > seen[c.id] && c.id !== open ? "new" : ""), c.name);
     if (c.kind === "room") b.append(el("small", "", " room"));
-    b.onclick = () => { drafts[open] = $("text").value; open = localStorage.open = c.id; $("text").value = drafts[open] || ""; drawn = "";
+    b.onclick = () => { drafts[open] = $("text").value; open = localStorage.open = c.id; $("text").value = drafts[open] || ""; drawn = ""; answer();
       $("log").replaceChildren(); $("error").textContent = ""; tab("chat"); refresh(); $("text").focus(); };
     out.push(b);
   }
@@ -370,22 +436,47 @@ function withLinks(text) {
   text.split(/(https?:\/\/[^\s<>"]+)/).forEach((s, i) => { if (i % 2) { const a = el("a", "", s); a.href = s; a.target = "_blank"; a.rel = "noopener noreferrer"; p.append(a); } else p.append(s); });
   return p;
 }
+let threads = localStorage.order !== "time", answering = {}, unfolded = new Set(), last = [];
+const grouped = () => current() && current().kind !== "person";          // private chats need no threads
+function line(r, day) {
+  const m = el("p", "m " + r.kind), [d, t] = r.time.split(" "); m.append(el("time", "", (day && d !== day ? d.slice(5) + " " : "") + t.slice(0, 5)));
+  if (r.kind !== "note") m.append(el("b", "", r.who + ": "));
+  m.append(withLinks(r.text));
+  if (r.kind === "in" && / \d+ hops?/.test(r.who)) { const b = el("button", "", "route"); b.title = "Latest route of this sender on the map";
+    b.onclick = () => map({route: r.name}); m.append(b); }
+  if (r.kind === "in" && grouped()) { const b = el("button", "", "reply"); b.title = "Reply to " + r.name; b.onclick = () => { answering[open] = r; answer(); $("text").focus(); }; m.append(b); }
+  return m;
+}
+function inThreads(rows) {
+  const byId = new Map(), list = [];
+  for (const r of rows) {                                               // rows are oldest first, so an answer finds its thread
+    let t = r.to && byId.get(r.to);
+    if (t) t.rest.push(r); else list.push(t = {first: r, rest: []});
+    t.last = r.time; byId.set(r.id, t);
+  }
+  return list.sort((a, b) => a.last < b.last ? -1 : a.last > b.last ? 1 : 0);      // like email: latest activity last
+}
 function show(rows) {
-  const key = open + rows.length + (rows.length ? rows[rows.length - 1].time + rows[rows.length - 1].text : ""); if (key === drawn) return; 
-  const log = $("log"), end = !drawn || log.scrollHeight - log.scrollTop - log.clientHeight < 60; drawn = key;
-  const out = []; let day = "";
-  for (const r of rows) {
-    const [d, t] = r.time.split(" "); if (d !== day) { day = d; out.push(el("div", "day", d)); }
-    const m = el("p", "m " + r.kind); m.append(el("time", "", t.slice(0, 5)));
-    if (r.kind !== "note") m.append(el("b", "", r.who + ": "));
-    m.append(withLinks(r.text));
-    if (r.kind === "in" && / \d+ hops?/.test(r.who)) { const b = el("button", "", "route"); b.title = "Latest route of this sender on the map";
-      b.onclick = () => map({route: r.who.replace(/ \d+ hops?.*$/, "")}); m.append(b); }
-    out.push(m);
+  const key = open + threads + unfolded.size + rows.length + (rows.length ? rows[rows.length - 1].time + rows[rows.length - 1].text : ""); if (key === drawn) return;
+  const log = $("log"), end = !drawn || log.scrollHeight - log.scrollTop - log.clientHeight < 60; drawn = key; last = rows;
+  const out = [], use = threads && grouped(); let day = "";
+  $("order").hidden = !grouped(); $("threads").setAttribute("aria-pressed", threads); $("bytime").setAttribute("aria-pressed", !threads);
+  for (const t of use ? inThreads(rows) : rows.map(r => ({first: r, rest: [], last: r.time}))) {
+    const d = t.last.split(" ")[0]; if (d !== day) { day = d; out.push(el("div", "day", d)); }
+    if (!t.rest.length) { out.push(line(t.first, d)); continue; }
+    const box = el("div", "thread"), sub = el("div", "replies"), hide = unfolded.has(t.first.id) ? 0 : Math.max(0, t.rest.length - 4);
+    if (hide) { const b = el("button", "more", `show ${hide} earlier ${hide === 1 ? "reply" : "replies"}`); b.onclick = () => { unfolded.add(t.first.id); const y = log.scrollTop; show(last); log.scrollTop = y; }; sub.append(b); }
+    sub.append(...t.rest.slice(hide).map(r => line(r, d))); box.append(line(t.first, d), sub); out.push(box);
   }
   log.replaceChildren(...out); if (end) log.scrollTop = log.scrollHeight;
 }
-function count() { const c = current(), n = new TextEncoder().encode($("text").value.trim()).length;
+const order = t => { threads = t; localStorage.order = t ? "threads" : "time"; drawn = ""; show(last); };
+$("threads").onclick = () => order(true); $("bytime").onclick = () => order(false);
+function answer() { const r = answering[open]; $("answer").hidden = !r; if (r) $("answer").firstElementChild.textContent = `Replying to ${r.name}: ${r.text}`; count(); }
+$("noanswer").onclick = () => { delete answering[open]; answer(); $("text").focus(); };
+$("text").onkeydown = e => { if (e.key === "Escape" && answering[open]) { delete answering[open]; answer(); } };
+const whole = () => { const t = $("text").value.trim(), r = answering[open]; return t && r ? `@[${r.name}] ${t}` : t; };
+function count() { const c = current(), n = new TextEncoder().encode(whole()).length;
   $("count").textContent = c && n ? `${n}/${c.max} B` : ""; $("count").className = c && n > c.max ? "over" : ""; }
 async function refresh() {
   try {
@@ -399,10 +490,10 @@ async function refresh() {
     list(); localStorage.seen = JSON.stringify(seen);
   } catch (e) { $("status").className = "off"; $("status").textContent = e instanceof TypeError ? "can't reach meshchat" : e.message; }
 }
-$("form").onsubmit = async e => { e.preventDefault(); const text = $("text").value, at = open; if (!text.trim()) return;
-  $("error").textContent = ""; $("text").value = ""; count();
-  try { await api("/api/send", {chat: at, text}); } catch (err) { $("error").textContent = err.message; if (at === open && !$("text").value) $("text").value = text; else drafts[at] = text; }
-  count(); setTimeout(refresh, 300); };
+$("form").onsubmit = async e => { e.preventDefault(); const text = $("text").value, at = open, full = whole(), r = answering[at]; if (!text.trim()) return;
+  $("error").textContent = ""; $("text").value = ""; delete answering[at]; answer();
+  try { await api("/api/send", {chat: at, text: full, ...(r ? {reply: r.id} : {})}); } catch (err) { $("error").textContent = err.message; if (r) answering[at] = r; if (at === open && !$("text").value) $("text").value = text; else drafts[at] = text; }
+  answer(); setTimeout(refresh, 300); };
 async function map(data) { $("error").textContent = ""; try { await api("/api/map", data); document.querySelector("iframe").src = "/map?" + Date.now(); tab("map"); }
   catch (e) { $("error").textContent = e.message; tab("chat"); } }
 async function repeaters() {

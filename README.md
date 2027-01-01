@@ -70,7 +70,8 @@ Commands need the repeater's admin password, and anything that changes it asks f
 `/map web on` serves meshchat at `http://<this computer's Tailscale address>:8093/`. It listens
 on the Tailscale address only, and only devices signed in with the same Tailscale account can
 open it, because the page can send messages and control repeaters (the Repeaters tab; only those whose
-admin password is already saved in meshchat take commands). From source, keep `meshchat_web.py` next to
+admin password is already saved in meshchat take commands). Channel messages are grouped into
+threads, like email, by the `@[name]` that replies start with. From source, keep `meshchat_web.py` next to
 `meshchat.py`.
 
 ## Publishing a new version (maintainer)
