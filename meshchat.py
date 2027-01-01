@@ -30,7 +30,9 @@ Chatting
                      them right away. (Ctrl+Space / F2 too, if your keyboard allows.)
 
 Contacts
-  /contacts          list contacts                 /channels   list channels
+  /contacts [name|distance|hops]
+                     list contacts with hops and distance, sorted (default: name)
+  /channels          list channels
   /channels add #name | remove <name>
                      join or leave a hashtag channel (e.g. /channels add #test)
   /channels keep [#name [off]]
@@ -63,7 +65,7 @@ Mesh and routes
 
 Repeaters and rooms
   /health [name|all] battery, uptime, noise, signal and queue of this mesh's repeaters
-                     and rooms heard this week: those within 10 km, or with a saved
+                     and rooms heard this week: those within 6.2 miles, or with a saved
                      password (all: the wider region's too; name: just that one)
   /health auto [on|off]
                      check them all by itself an hour after sunset and 45 minutes
@@ -71,6 +73,9 @@ Repeaters and rooms
                      sun on the panels, for /trend (on by default; saved)
   /report [room]     check them all, then post a short mesh health report to TTRoom
                      (or the room named); shows it first and asks before posting
+  /report to [name | off]
+                     send /report and /trend post by message to these contacts instead
+                     of to a room (saved)
   /trend [name]      battery trend from saved checks: drain per hour in the dark,
                      charge per hour in sunlight, net per day, level at rest (the
                      last reading after dark; sun pushes it up), days left (no name: all,
@@ -116,20 +121,27 @@ This companion
   /notify [all|dm|off] [sound on|off]
                      desktop pop-ups: dm (default) = private messages, room posts and
                      channel mentions of you; all = every message; off (saved)
+  /spell [on | off | add <word> | remove <word>]
+                     misspelled words are underlined as you type; F7 fixes the last one
+                     (again: next suggestion, then your spelling). On by default; saved
 
 Walk-test bot (leave meshchat running at home, walk with another companion)
   /bot on <contact>  auto-reply to that contact's messages with how they were heard:
                      SNR, RSSI, hops, route back, distance (if it shares position).
                      They text: anything = signal test, "stats" = their summary,
                      "ping" = round-trip time, "trace" = signal at each repeater
-                     on the way, "report" = battery of every repeater and room (a
+                     on the way, "trend" = battery trend, "report" = battery of every repeater and room (a
                      check up to 30 minutes old is reused), "help" = this list. The
                      setting is saved.
+  /ack on <place> | off   answer tests on #test with "@[name] N hops to <place>"
   /bot off | add <contact> | remove <contact> | stats
                      Every test is also saved to walktest.csv (for a coverage map).
 
   /update            install the newest meshchat from GitHub (checked once a day at
                      start; /update check off stops that)     /version  this version
+A short line that starts with a command name but has no "/" (like "contacts") is not
+sent; enter it again to send it as a message.
+
   /help [words]      this help, or only the parts that mention all the words
                      (e.g. /help battery, /help trend post)    /quit  exit (or Ctrl+D)
 
@@ -194,11 +206,13 @@ DIM, BOLD, CYAN, GREEN, YELLOW, RED, MAGENTA, BLUE, RESET = (
     "\033[2m", "\033[1m", "\033[36m", "\033[32m", "\033[33m", "\033[31m", "\033[35m",
     "\033[34m", "\033[0m")
 
+CONTACT_SORTS = ("name", "distance", "hops")    # /contacts <sort>
 CONTACT_TYPES = {1: "chat", 2: "repeater", 3: "room", 4: "sensor"}
 TXT_CLI_DATA = 1                        # message type a repeater uses for command-line replies
 MAX_CHANNELS = 40
 ADMIN_REPLY_TIMEOUT = 8.0
-LOCAL_RADIUS_KM = 10      # /health, /report and the automatic checks: repeaters this close are "this mesh"
+METERS_PER_MILE = 1609.344
+LOCAL_RADIUS_MI = 6.2     # /health, /report and the automatic checks: repeaters this close are "this mesh"
 GPS_WAIT_EVERY, GPS_WAIT_MAX = 30, 15 * 60   # /gps <name> wait: poll interval, give up after
 TRACE_DEFAULT_TIMEOUT = 7.5
 TRACE_PROBE_GAP = 0.25
@@ -208,7 +222,9 @@ COMMANDS = ["/to", "/ch", "/back", "/contacts", "/channels", "/flood", "/retries
             "/trace", "/bestpath", "/path",
             "/add", "/remove", "/bat", "/health", "/admin", "/room", "/done",
             "/manage", "/ping", "/telemetry", "/location", "/neighbors", "/gps", "/discover",
-            "/advert", "/notify", "/bot", "/report", "/trend", "/map", "/companion", "/pubkey", "/voice", "/update", "/version", "/help", "/quit"]
+            "/advert", "/notify", "/spell", "/bot", "/ack", "/report", "/trend", "/map", "/companion", "/pubkey", "/voice", "/update", "/version", "/help", "/quit"]
+# a short line starting with one of these is probably a command typed without its "/"
+COMMAND_WORDS = {c[1:] for c in COMMANDS} | {"q", "exit", "r", "h", "adverts", "settings"}
 CONTACT_ARG_CMDS = {"/manage", "/pubkey", "/ping", "/telemetry", "/to", "/heard", "/info", "/remove", "/trace", "/bestpath", "/path"}
 REPEATER_ARG_CMDS = {"/bat", "/health", "/admin", "/room", "/neighbors", "/gps"}  # complete repeater/room names
 ADMIN_COMMANDS = [
@@ -328,6 +344,12 @@ def log(direction, chat, who, text, log_file=DEFAULT_LOG_FILE):
 
 def info(text):
     print(f"{DIM}{stamp()}{RESET} {YELLOW}* {text}{RESET}")
+
+
+def distance_text(meters):
+    """A distance for display: miles, or feet when under a tenth of a mile."""
+    miles = meters / METERS_PER_MILE
+    return f"{meters / 0.3048:.0f} ft" if miles < 0.1 else f"{miles:.1f} mi"
 
 
 def bearing_text(lat1, lon1, lat2, lon2):
@@ -452,6 +474,133 @@ class SafeFileHistory(FileHistory):
         super().append_string(string)
 
 
+# ---------- spell check ----------
+SPELL_FILES = ("/usr/share/dict/words", "/usr/share/dict/american-english")
+SPELL_JARGON = set("""meshcore meshchat meshtastic lora repeater repeaters treetops rx tx snr rssi dbi dbm
+    advert adverts unscoped telemetry firmware bluetooth esp heltec wifi gps mqtt app apps ok lol yall y'all
+    haha hmm yep nope gonna wanna gotta btw fyi thx pls hi hey ack pong bot bots online offline email
+    emoji solar noon admin""".split())
+SPELL_COMMON = set("""the be to of and a in that have it for not on with he as you do at this but his by from
+    they we say her she or an will my one all would there their what so up out if about who get which go me
+    when make can like time no just him know take people into year your good some could them see other than
+    then now look only come its over think also back after use two how our work first well way even new want
+    because any these give day most us is are was were been has had did said does going here where why very
+    much more really still should through before again between both down off too yes please thanks tomorrow
+    today tonight morning night message received receive heard hear test signal antenna battery house tree
+    near local right left until while might maybe probably definitely separate weather channel room""".split())
+
+
+def spell_cost(a, b, limit=2.0):
+    """How different two words are; the usual slips (swapped or doubled letters, a wrong
+    vowel) count a little less than other changes. More than limit: limit + 1."""
+    if abs(len(a) - len(b)) > limit:
+        return limit + 1
+    before, prev = None, list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        cur = [i]
+        for j, y in enumerate(b, 1):
+            drop = 0.8 if i > 1 and a[i - 2] == x else 1
+            add = 0.8 if j > 1 and b[j - 2] == y else 1
+            swap = 0 if x == y else 0.9 if x in "aeiou" and y in "aeiou" else 1
+            best = min(prev[j] + drop, cur[j - 1] + add, prev[j - 1] + swap)
+            if i > 1 and j > 1 and x == b[j - 2] and a[i - 2] == y and x != y:
+                best = min(best, before[j - 2] + 0.8)
+            cur.append(best)
+        if min(cur) > limit:
+            return limit + 1
+        before, prev = prev, cur
+    return prev[-1]
+
+
+class Speller:
+    """Finds misspelled words with the system's word list; works offline."""
+
+    def __init__(self, files=SPELL_FILES):
+        self.files = files
+        self.words = None            # loaded when first needed; an empty set: no word list
+        self.extra = set()           # the user's own words, and names on the mesh
+
+    def load(self):
+        if self.words is None:
+            self.words = set()
+            for path in self.files:
+                try:
+                    with open(path, encoding="utf-8", errors="ignore") as f:
+                        self.words = {w.strip().lower() for w in f} | SPELL_JARGON
+                    break
+                except OSError:
+                    continue
+        return self.words
+
+    def knows(self, word):
+        w = word.lower()
+        if w.endswith("'s"):
+            w = w[:-2]
+        return len(w) < 2 or w in self.load() or w in self.extra
+
+    def mistakes(self, text, cursor=None):
+        """[(start, word)] of misspelled words, without the one being typed at the cursor.
+        Codes, links, @mentions, #channels, CAPITALS and names in mid-sentence are skipped."""
+        if not self.load():
+            return []
+        text = text.replace("\u2019", "'")
+        plain = re.sub(r"@\[[^\]]*\]", lambda m: " " * len(m.group()), text)
+        out = []
+        for tok in re.finditer(r"\S+", plain):
+            if re.search(r"[0-9@#/\\_=<>]|\w\.\w", tok.group()):
+                continue
+            starts = not plain[:tok.start()].strip() or plain[:tok.start()].rstrip()[-1] in ".!?"
+            for m in re.finditer(r"[^\W\d_]+(?:'[^\W\d_]+)*", tok.group()):
+                w, at = m.group(), tok.start() + m.start()
+                if not w.isascii() or (w[1:] != w[1:].lower()) or (w[0].isupper() and not (starts and m.start() == 0)):
+                    continue
+                if cursor is not None and at < cursor <= at + len(w) and cursor == len(text):
+                    continue
+                if not self.knows(w):
+                    out.append((at, w))
+        return out
+
+    def suggest(self, word, count=4):
+        """The most likely intended words, best first."""
+        w = word.lower()
+        found = []
+        for c in self.load() | self.extra:
+            if abs(len(c) - len(w)) > 2 or not (c[:1] == w[:1] or c[:1] in w[1:2] or c[1:2] == w[:1]):
+                continue
+            cost = spell_cost(w, c)
+            if cost <= (2 if len(w) > 4 else 1):
+                found.append((cost - (0.5 if c in SPELL_COMMON else 0), c[:1] != w[:1], "'" in c, c))
+        best = [c for *_, c in sorted(found)[:count]]
+        return [c[:1].upper() + c[1:] for c in best] if word[:1].isupper() else best
+
+
+def spell_lexer(chat):
+    """Underlines misspelled words in the input line."""
+    from prompt_toolkit.lexers import Lexer
+
+    class SpellLexer(Lexer):
+        def invalidation_hash(self):             # redraw when the cursor leaves a word, too
+            try:
+                at = get_app().current_buffer.cursor_position
+            except Exception:
+                at = None
+            return at, chat.spell_active(), len(chat.speller.extra)
+
+        def lex_document(self, document):
+            def line(n):
+                text = document.lines[n]
+                if n or not chat.spell_active(text):
+                    return [("", text)]
+                parts, at = [], 0
+                for start, word in chat.speller.mistakes(text, document.cursor_position):
+                    parts += [("", text[at:start]), ("ansired underline", text[start:start + len(word)])]
+                    at = start + len(word)
+                return parts + [("", text[at:])]
+            return line
+
+    return SpellLexer()
+
+
 class ChatCompleter(Completer):
     """Tab completion for commands, contact names, channel names, and admin commands."""
 
@@ -485,6 +634,10 @@ class ChatCompleter(Completer):
             for mode in ("all", "new", "off"):
                 if mode.startswith(arg_l):
                     yield Completion(mode, start_position=-len(arg), display=mode)
+        elif cmd == "/contacts":
+            for opt in CONTACT_SORTS:
+                if opt.startswith(arg_l):
+                    yield Completion(opt, start_position=-len(arg), display=opt)
         elif cmd == "/add":
             for key, c in getattr(self.chat.mc, "pending_contacts", {}).items():
                 name = c.get("adv_name", "")
@@ -750,6 +903,7 @@ class Chat:
         self.last_dm_key = None
         self.unread = {}        # target -> unread count
         self.admin_key = None   # public_key while in /admin mode
+        self.held_line = None   # last line held back as a command without its "/"
         self.passwords = load_passwords()
         self.settings = load_settings()
         self.retries = {**DEFAULT_RETRIES, **self.settings.get("retries", {})}
@@ -761,8 +915,11 @@ class Chat:
         self.bot_on = self.settings.get("bot_on", False)          # walk-test auto-replies
         self.bot_allow = set(self.settings.get("bot_allow", []))  # public keys it answers
         self.bot_tests = []                                       # this session's results
+        self.ack_last = {}        # #test sender -> time of last "N hops to ..." reply
         self.link_changes = 0     # times the link to the companion dropped or came back
         self.report_pending = set()   # keys of people whose "report" is being prepared
+        self.speller = Speller()
+        self._spell_cycle = None  # the word F7 is changing and its suggestions
         self.last_report = None   # (time, entries, how many answered) of the last mesh check
         self.report_lock = asyncio.Lock()
         self._kept = None         # messages of /channels keep, loaded when first needed
@@ -865,7 +1022,7 @@ class Chat:
                 and not text.startswith("/"))
         if auto:
             info(f"voice: {text}")
-            await self.handle(text)
+            await self.handle(text, typed=False)     # speech is never a command
             return
         buf = self.prompt_session.default_buffer if self.prompt_session else None
         if buf is None:
@@ -1025,7 +1182,7 @@ class Chat:
         """Readable lines from Cayenne LPP telemetry readings."""
         units = {"voltage": "V", "temperature": "°C", "humidity": "%", "barometer": "hPa",
                  "current": "A", "power": "W", "altitude": "m", "percentage": "%",
-                 "luminosity": "lux", "distance": "m"}
+                 "luminosity": "lux"}
         me = self.mc.self_info or {}
         lines = []
         for it in items or []:
@@ -1037,7 +1194,7 @@ class Chat:
                     text += f", {v['altitude']} m altitude"
                 if me.get("adv_lat") or me.get("adv_lon"):
                     d = self.distance_m(me["adv_lat"], me["adv_lon"], lat, lon)
-                    text += (f"  ({d:.0f} m" if d < 1000 else f"  ({d / 1000:.1f} km") + \
+                    text += f"  ({distance_text(d)}" + \
                             f" {bearing_text(me['adv_lat'], me['adv_lon'], lat, lon)})"
                 lines.append(("position", text))
             elif isinstance(v, dict):
@@ -1048,6 +1205,8 @@ class Chat:
                 if t == "voltage" and isinstance(v, (int, float)) and 3.0 < v < 4.4:
                     extra = f" (~{battery_pct(int(v * 1000))}%)"
                 text = f"{val} {units.get(t, '')}".strip() + extra
+                if t == "distance" and isinstance(v, (int, float)):
+                    text = distance_text(v)
                 if t == "temperature" and isinstance(v, (int, float)):     # Fahrenheit first
                     text = f"{v * 9 / 5 + 32:.1f} °F ({v:.1f} °C)"
                 lines.append((t, text))
@@ -1085,12 +1244,12 @@ class Chat:
         self.log("STAT", "telemetry", who, "; ".join(f"{k} {v}" for k, v in rows))
 
     def _distance_text(self, c):
-        """' 1.2 km NE' from this companion to contact c, or '' if a position is missing."""
+        """'0.7 mi NE' from this companion to contact c, or '' if a position is missing."""
         me = self.mc.self_info or {}
         if not c or not self.has_loc(c) or not (me.get("adv_lat") or me.get("adv_lon")):
             return ""
         d = self.distance_m(me["adv_lat"], me["adv_lon"], c["adv_lat"], c["adv_lon"])
-        dist = f"{d:.0f} m" if d < 1000 else f"{d / 1000:.1f} km"
+        dist = distance_text(d)
         return f"{dist} {bearing_text(me['adv_lat'], me['adv_lon'], c['adv_lat'], c['adv_lon'])}"
 
     async def cmd_neighbors(self, arg):
@@ -1131,7 +1290,7 @@ class Chat:
             dist = ""
             if nc and self.has_loc(nc) and self.has_loc(c):   # how far the neighbor is from the repeater
                 d = self.distance_m(c["adv_lat"], c["adv_lon"], nc["adv_lat"], nc["adv_lon"])
-                dist = (f"{d:.0f} m" if d < 1000 else f"{d / 1000:.1f} km") + " from it"
+                dist = distance_text(d) + " from it"
             note = ""
             if nc and nc.get("type") != 2:     # repeaters only track repeater adverts
                 note = f"  {YELLOW}(old entry: from when it was a repeater; {kind}s aren't tracked){RESET}"
@@ -1371,7 +1530,7 @@ class Chat:
         if hops:
             parts.append("all direct" if max(hops) == 0 else f"max {max(hops)} hop{'s' if max(hops) != 1 else ''}")
         if far:
-            parts.append(f"farthest {max(far) / 1000:.2f} km")
+            parts.append(f"farthest {max(far) / METERS_PER_MILE:.2f} mi")
         return ", ".join(parts)
 
     def bot_stats_print(self):
@@ -1383,7 +1542,7 @@ class Chat:
     def bot_command(text):
         """'stats' / 'help' if the message is one of the bot's commands ("Stats." counts)."""
         word = (text or "").strip().lower().strip(" .!?,")
-        return word if word in ("stats", "help", "ping", "trace", "report") else ("help" if (text or "").strip() == "?" else "")
+        return word if word in ("stats", "help", "ping", "trace", "report", "trend") else ("help" if (text or "").strip() == "?" else "")
 
     async def bot_reply(self, sender, m, in_room=None):
         """Answer a walk-test message with how well it was heard, and record it."""
@@ -1402,10 +1561,13 @@ class Chat:
         if text == "help":
             await self.send_dm(sender, "[bot] Any msg = signal test. Also: stats = your summary, "
                                        "ping = round-trip time, trace = signal at each repeater, "
-                                       "report = batteries")
+                                       "report = batteries, trend = drain")
             return
         if text == "report":
             await self.bot_report(sender)
+            return
+        if text == "trend":
+            await self.bot_trend(sender)
             return
         if text in ("ping", "trace") and in_room:
             await self.send_dm(sender, f"[bot] send '{text}' to me privately, not in {in_room}")
@@ -1451,7 +1613,7 @@ class Chat:
             parts.append(back)
         if dist is not None:
             fresh = now - (c.get("last_advert") or 0) < 600
-            parts.append(f"{dist / 1000:.2f} km" + ("" if fresh else " (old position)"))
+            parts.append(f"{dist / METERS_PER_MILE:.2f} mi" + ("" if fresh else " (old position)"))
         reply = ", ".join(parts)
         if len(reply.encode()) > MAX_BYTES and back:      # long route names: drop them first
             parts.remove(back)
@@ -2161,28 +2323,22 @@ class Chat:
         return " direct" if n == 0 else f" {n} hop{'s' if n != 1 else ''}"
 
     def delivered_by(self, m):
-        """(' via <repeater>' for the screen, details for the log) for a channel message,
-        from the raw packet's path: its last hop is the repeater we heard it from.
-        ('', '') when the packet wasn't matched (e.g. fetched later from the companion)."""
+        """Log details of how a channel message reached us, from the raw packet's path: its
+        last hop is the repeater we heard it from. '' when the packet wasn't matched
+        (e.g. fetched later from the companion)."""
         path = m.get("path")
         if path is None:
-            return "", ""
+            return ""
         sig = ""
         if m.get("SNR") is not None:
             sig = f", SNR {m['SNR']:+.1f}" + (f" RSSI {m['RSSI']}" if m.get("RSSI") is not None else "")
         mode = m.get("path_hash_mode")
         hops = self.decode_hops(path, mode if mode is not None and mode >= 0 else 0)
         if not hops:
-            return f" (heard from the sender directly{sig})", f"direct{sig}"
+            return f"direct{sig}"
         last = hops[-1]
         name = self.format_hop(last, include_hex=False)
-        known = name != last
-        if not known:
-            shown = f"{last} (a repeater not in your contacts)"
-        else:                                    # ambiguous names already carry the code
-            shown = name if name.startswith(last + " ") else f"{name} ({last})"
-        return (f" via {shown}{sig}",
-                f"via {name if known else last}{sig}, path {self.full_path(hops)}")
+        return f"via {name if name != last else last}{sig}, path {self.full_path(hops)}"
 
     def full_path(self, hops):
         """Every hop for the log, first repeater first, keeping the codes next to the names."""
@@ -2315,15 +2471,64 @@ class Chat:
         me = (self.mc.self_info or {}).get("name", "")
         mention = bool(me and me.lower() in body.lower())
         tag = f" {YELLOW}{BOLD}[mention]{RESET}" if mention else ""
-        via, heard = self.delivered_by(m)
+        heard = self.delivered_by(m)
         self.show_message(("ch", idx),
                           f"{DIM}{stamp(m.get('sender_timestamp'))}{RESET} {MAGENTA}[{ch}]{RESET}{tag} "
-                          f"{CYAN}{BOLD}{sender}{RESET}{DIM}{self.hops(m)}{via}{RESET}: {body}")
+                          f"{CYAN}{BOLD}{sender}{RESET}{DIM}{self.hops(m)}{RESET}: {body}")
         self.log("IN", f"#{ch.lstrip('#')}", f"{sender}{self.hops(m)}", body)
         self.log("STAT", "heard", sender, f"#{ch.lstrip('#')} {heard or self.path_missing(m)}")
         self.keep_message(idx, sender, body, m.get("sender_timestamp"))
         self._mark_unread(("ch", idx))
         self.notify(f"{sender} in {ch}", body, "mention" if mention else "channel")
+        reply = self.test_ack(ch, sender, body, m)
+        if reply:
+            self.spawn(self.send_test_ack(idx, reply))
+
+    # ---------- /ack: the customary "N hops to <place>" answer to a test on #test ----------
+    ACK_EVERY = 600                  # seconds between replies to the same sender
+    ACK_PER_HOUR = 20                # replies per hour, everyone together
+
+    def test_ack(self, ch, sender, body, m):
+        """The reply owed to this channel message, or None. Only short test/ping messages
+        from people are answered: answering bots or replies would loop."""
+        place = self.settings.get("ack_place")
+        me = (self.mc.self_info or {}).get("name", "")
+        if not place or ch.lower() != "#test" or sender in ("?", me):
+            return None
+        if re.search(r"\U0001F916|\bbot\b", sender, re.I) or "@[" in body:
+            return None
+        if len(body) > 40 or not re.search(r"\b(test|testing|ping)\b", body, re.I):
+            return None
+        now, n = time.time(), m.get("path_len", -1)
+        sent = m.get("sender_timestamp") or 0
+        if n is None or not 0 <= n < 255 or 120 < now - sent < 2 * 86400:   # unknown hops, or old
+            return None
+        self.ack_last = {k: t for k, t in self.ack_last.items() if now - t < 3600}
+        if now - self.ack_last.get(sender, 0) < self.ACK_EVERY or len(self.ack_last) >= self.ACK_PER_HOUR:
+            return None
+        self.ack_last[sender] = now
+        how = "direct" if n == 0 else f"{n} hop{'s' if n != 1 else ''}"
+        return fit(f"@[{sender}] {how} to {place}")
+
+    async def send_test_ack(self, idx, text):
+        await asyncio.sleep(3)                          # let the flood of the test die down
+        await self.send_channel(idx, text)
+
+    def cmd_ack(self, arg):
+        """/ack [on <place> | off]"""
+        words = arg.split()
+        sub = words[0].lower() if words else ""
+        if sub == "on" and len(words) > 1:
+            self.settings["ack_place"] = " ".join(words[1:])
+            save_settings(self.settings)
+        elif sub == "off":
+            self.settings.pop("ack_place", None)
+            save_settings(self.settings)
+        elif sub:
+            info("usage: /ack on <place> | off")
+            return
+        place = self.settings.get("ack_place")
+        info(f"#test replies ON: @[sender] N hops to {place}" if place else "#test replies off")
 
     # ---------- /channels keep: catch-up for people who missed channel messages ----------
     KEEP_COUNT = 50                  # messages kept per channel
@@ -2550,6 +2755,35 @@ class Chat:
         sent, seen = c.get("last_advert", 0) or 0, c.get("lastmod", 0) or 0
         return bool(sent) and (sent > now + 3600 or (seen and seen - sent > 30 * 86400))
 
+    def show_contacts(self, arg=""):
+        """/contacts [name|distance|hops]: every contact with its route length and distance.
+        Nearest or fewest hops first; unknown distances and flood (no route yet) go last."""
+        order = arg.strip().lower() or "name"
+        if order not in CONTACT_SORTS:
+            info("usage: /contacts [name|distance|hops]")
+            return
+        me = self.mc.self_info or {}
+        has_me = bool(me.get("adv_lat") or me.get("adv_lon"))
+
+        def meters(c):
+            if not has_me or not self.has_loc(c):
+                return math.inf
+            return self.distance_m(me["adv_lat"], me["adv_lon"], c["adv_lat"], c["adv_lon"])
+
+        def hops(c):
+            n = c.get("out_path_len", -1)
+            return math.inf if n is None or n < 0 else n
+
+        keys = {"name": lambda c: (),
+                "distance": lambda c: (meters(c),),
+                "hops": lambda c: (hops(c), meters(c))}
+        for c in sorted(self.mc.contacts.values(),
+                        key=lambda c: (*keys[order](c), c["adv_name"].lower())):
+            print(f"   {c['adv_name']:<30} {DIM}{CONTACT_TYPES.get(c['type'], '?'):<10}"
+                  f"{self.route(c):<9}{self._distance_text(c)}{RESET}")
+        if order == "distance" and not has_me:
+            info("set your companion's position (/location) to sort by distance")
+
     async def show_heard(self, query=""):
         """Contacts sorted by when they were last heard; flags nodes whose clock is clearly wrong."""
         await self.mc.ensure_contacts(follow=True)
@@ -2608,7 +2842,7 @@ class Chat:
             me = self.mc.self_info or {}
             if me.get("adv_lat") or me.get("adv_lon"):
                 d = self.distance_m(me["adv_lat"], me["adv_lon"], lat, lon)
-                dist = f"{d:.0f} m" if d < 1000 else f"{d / 1000:.1f} km"
+                dist = distance_text(d)
                 loc_str += f"  {DIM}({dist} {bearing_text(me['adv_lat'], me['adv_lon'], lat, lon)}){RESET}"
             row("location", loc_str)
         else:
@@ -3191,7 +3425,7 @@ class Chat:
                 seen.update(g["public_key"] for g in group)
                 clusters.append(group)
         for g in clusters:
-            issues.append((1, f"{len(g)} repeaters within 100 m of each other: "
+            issues.append((1, f"{len(g)} repeaters within 330 ft of each other: "
                               + ", ".join(x["adv_name"] for x in g)
                               + ". They cover the same area but each repeats every flood; "
                                 "consider moving all but one."))
@@ -3296,7 +3530,7 @@ class Chat:
             if near:
                 print(H("Nearest repeaters with a location"))
                 for d, c in near:
-                    dist = f"{d:.0f} m" if d < 1000 else f"{d / 1000:.1f} km"
+                    dist = distance_text(d)
                     print(f"   {c['adv_name']:<28} {dist:>8}   heard {self.ago(now - self.last_heard(c))}")
         elif report["located"]:
             print(H("Nearest repeaters with a location"))
@@ -3526,13 +3760,13 @@ class Chat:
 
     def is_local(self, c):
         """Part of this mesh rather than the wider region: a saved password, or within
-        LOCAL_RADIUS_KM of this companion, or (no position to tell) a known route to it."""
+        LOCAL_RADIUS_MI of this companion, or (no position to tell) a known route to it."""
         if self.has_saved_password(c):
             return True
         me = self.mc.self_info or {}
         if self.has_loc(c) and (me.get("adv_lat") or me.get("adv_lon")):
             return self.distance_m(me["adv_lat"], me["adv_lon"], c["adv_lat"], c["adv_lon"]) \
-                < LOCAL_RADIUS_KM * 1000
+                < LOCAL_RADIUS_MI * METERS_PER_MILE
         return c.get("out_path_len", -1) >= 0
 
     def health_targets(self, quiet=False, everyone=False):
@@ -3568,6 +3802,37 @@ class Chat:
             return None
         return rooms[0]
 
+    def report_recipients(self):
+        """The contacts set with /report to."""
+        return [self.mc.contacts[k] for k in self.settings.get("report_to", []) if k in self.mc.contacts]
+
+    def pick_recipients(self, arg, usage):
+        """Who gets a post: the room named, else everyone set with /report to, else a room."""
+        if not arg and self.settings.get("report_to"):
+            found = self.report_recipients()
+            if not found:
+                info("nobody set with /report to is in contacts now; nothing sent")
+            return found
+        room = self.pick_room(arg, usage)
+        return [room] if room else []
+
+    def cmd_report_to(self, arg):
+        """/report to [name | off]"""
+        keys = list(self.settings.get("report_to", []))
+        if arg.lower() == "off":
+            keys = []
+        elif arg:
+            c = self.find_contact(arg)
+            if not c:
+                return
+            if c["public_key"] not in keys:
+                keys.append(c["public_key"])
+        if arg:
+            self.settings["report_to"] = keys
+            save_settings(self.settings)
+        who = ", ".join(self.contact_name(k) for k in keys)
+        info(f"/report and /trend post go to: {who or 'a room server (TTRoom if there are several)'}")
+
     @staticmethod
     def pack_posts(head, entries):
         """Join entries after head into as few posts as fit the radio limit."""
@@ -3581,22 +3846,26 @@ class Chat:
         posts.append(cur.rstrip(", "))
         return [fit(p) for p in posts]
 
-    async def post_to_room(self, room, posts, what):
-        """Show the posts, ask, then log in and post them. Nothing is sent without a 'y'."""
-        print(f"   {BOLD}{what} for {room['adv_name']}{RESET}:")
+    async def post_to(self, recipients, posts, what):
+        """Show the posts, ask, then send them (logging in to a room first). Nothing is sent
+        without a 'y'."""
+        names = " and ".join(c["adv_name"] for c in recipients)
+        print(f"   {BOLD}{what} for {names}{RESET}:")
         for p in posts:
             print(f"   {CYAN}{p}{RESET}")
-        if not await self._confirm(f"Post this to {room['adv_name']}"
-                                   f"{f' as {len(posts)} posts' if len(posts) > 1 else ''}? (y/N) "):
-            info("not posted")
+        if not await self._confirm(f"Send this to {names}"
+                                   f"{f' as {len(posts)} messages' if len(posts) > 1 else ''}? (y/N) "):
+            info("not sent")
             return
-        ok, responded = await self.login(room, quiet=True)
-        if not ok:
-            info(f"{RED}couldn't log in to {room['adv_name']}: " +
-                 ("login refused" if responded else "no answer"))
-            return
-        for p in posts:
-            await self.send_dm(room, p)
+        for c in recipients:
+            if c.get("type") == 3:
+                ok, responded = await self.login(c, quiet=True)
+                if not ok:
+                    info(f"{RED}couldn't log in to {c['adv_name']}: " +
+                         ("login refused" if responded else "no answer"))
+                    continue
+            for p in posts:
+                await self.send_dm(c, p)
 
     async def check_mesh(self, targets):
         """Check each target and keep the result for report_posts() and the bot's "report".
@@ -3671,9 +3940,13 @@ class Chat:
             self.report_pending.discard(key)
 
     async def cmd_report(self, arg):
-        """Check every repeater and room, then post a short mesh health report to a room."""
-        room = self.pick_room(arg, "/report [room]")
-        if not room:
+        """Check every repeater and room, then send a short mesh health report."""
+        words = arg.split(maxsplit=1)
+        if words and words[0].lower() == "to":
+            self.cmd_report_to(words[1].strip() if len(words) > 1 else "")
+            return
+        recipients = self.pick_recipients(arg, "/report [room]")
+        if not recipients:
             return
         targets = self.health_targets()
         if not targets:
@@ -3688,7 +3961,7 @@ class Chat:
             info("report cancelled; nothing posted")
             return
         posts = self.report_posts("Mesh health ")
-        await self.post_to_room(room, posts, "report (battery % per node)")
+        await self.post_to(recipients, posts, "report (battery % per node)")
 
     # ---------- battery trend from the log ----------
     COMPANION_BAT_EVERY = 15 * 60                        # seconds between logged companion readings
@@ -4090,7 +4363,7 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
                 n["bat"] = f"{mv / 1000:.2f} V (~{battery_pct(mv)}%)"
             if has_me:
                 d = self.distance_m(me["adv_lat"], me["adv_lon"], c["adv_lat"], c["adv_lon"])
-                n["dist"] = (f"{d:.0f} m" if d < 1000 else f"{d / 1000:.1f} km") + " " + \
+                n["dist"] = distance_text(d) + " " + \
                     bearing_text(me["adv_lat"], me["adv_lon"], c["adv_lat"], c["adv_lon"])
             nodes.append(n)
         # who hears whom: the latest /neighbors answer of each repeater, from the log
@@ -4170,10 +4443,10 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         post_at = next((i for i, w in enumerate(words) if w.lower() == "post"), None)
         room_arg = " ".join(words[post_at + 1:]) if post_at is not None else ""
         name = " ".join(words[:post_at] if post_at is not None else words)
-        room = None
+        recipients = []
         if post_at is not None:
-            room = self.pick_room(room_arg, "/trend [name] post [room]")
-            if not room:
+            recipients = self.pick_recipients(room_arg, "/trend [name] post [room]")
+            if not recipients:
                 return
         me = self.companion_name()
         want_me = not name or name.lower() in ("companion", "me", "self") or name.lower() in me.lower()
@@ -4199,6 +4472,18 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             names = [c["adv_name"]]
         else:
             names = None
+        rows = self.trend_rows(names, show=True)
+        if not rows or not recipients:
+            if rows:
+                print(f"   {DIM}(% from voltage is rough; '/trend {name + ' ' if name else ''}post' "
+                      f"sends this as messages){RESET}")
+            return
+        await self.post_to(recipients, self.trend_posts(rows), "battery trend")
+
+    def trend_rows(self, names, show=False):
+        """[(name, trend)] from the saved readings, for the nodes named (None: every repeater
+        and room, and this companion)."""
+        me = self.companion_name()
         data = self.battery_readings()
         if names is None:                                # nodes as named now (renamed ones drop out)
             current = {c["adv_name"] for c in self.mc.contacts.values() if c.get("type") in (2, 3)}
@@ -4209,32 +4494,38 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
                 tr = self.companion_trend(data.get(n, []))
                 if tr:                                   # solar charged: day/night view too
                     tr["solar"] = self.battery_trend(data.get(n, []), *self.node_location(n))
-                if not tr:
-                    info(f"{n}: not enough battery readings yet (one is saved every 15 minutes "
-                         "while meshchat runs)")
-                    continue
+                need = "one is saved every 15 minutes while meshchat runs"
             else:
                 tr = self.battery_trend(data.get(n, []), *self.node_location(n))
+                need = "run /health now and then; each check is saved and used here"
             if not tr:
-                info(f"{n}: not enough battery readings yet (run /health now and then; "
-                     "each check is saved and used here)")
+                if show:
+                    info(f"{n}: not enough battery readings yet ({need})")
                 continue
             rows.append((n, tr))
-            print(f"   {BOLD}{n}{RESET}  {DIM}{tr['n']} readings since "
-                  f"{time.strftime('%b %d %H:%M', time.localtime(tr['since']))}, "
-                  f"range {tr['low'] / 1000:.2f}-{tr['high'] / 1000:.2f} V{RESET}")
-            print(f"      {self.trend_text(n, tr)}")
-        if not rows or room is None:
-            if rows:
-                print(f"   {DIM}(% from voltage is rough; '/trend {name + ' ' if name else ''}post' "
-                      f"shares this in TTRoom){RESET}")
-            return
+            if show:
+                print(f"   {BOLD}{n}{RESET}  {DIM}{tr['n']} readings since "
+                      f"{time.strftime('%b %d %H:%M', time.localtime(tr['since']))}, "
+                      f"range {tr['low'] / 1000:.2f}-{tr['high'] / 1000:.2f} V{RESET}")
+                print(f"      {self.trend_text(n, tr)}")
+        return rows
+
+    def trend_posts(self, rows):
+        """trend_rows() as short messages."""
         if len(rows) == 1:
-            posts = [fit(f"Battery trend {time.strftime('%b %d')}: " + self.trend_text(*rows[0]))]
-        else:
-            posts = self.pack_posts(f"Battery trend {time.strftime('%b %d %H:%M')}: ",
-                                    [self.trend_text(n, tr, short=True) for n, tr in rows])
-        await self.post_to_room(room, posts, "battery trend")
+            return [fit(f"Battery trend {time.strftime('%b %d')}: " + self.trend_text(*rows[0]))]
+        return self.pack_posts(f"Battery trend {time.strftime('%b %d %H:%M')}: ",
+                               [self.trend_text(n, tr, short=True) for n, tr in rows])
+
+    async def bot_trend(self, sender):
+        """Answer "trend" from the saved readings: this mesh's nodes and this companion."""
+        names = [self.companion_name()] + [c["adv_name"] for c in self.health_targets(quiet=True)]
+        rows = self.trend_rows(names)
+        if not rows:
+            await self.send_dm(sender, "[bot] trend: not enough battery readings yet")
+            return
+        for post in self.trend_posts(rows):
+            await self.send_dm(sender, "[bot] " + post if len(("[bot] " + post).encode()) <= MAX_BYTES else post)
 
     AUTO_HEALTH_AFTER_SUNSET = 60 * 60                   # seconds: panels give nothing by then
     AUTO_HEALTH_BEFORE_SUNRISE = 45 * 60
@@ -4799,6 +5090,79 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             return f"room:{c['adv_name']} > "
         return f"@{c['adv_name']} > "
 
+    # ---------- spell check ----------
+    def spell_active(self, text=""):
+        """Only messages are checked: not commands, repeater admin lines or passwords."""
+        return self.settings.get("spell", True) and not self.asking and self.admin_key is None \
+            and not text.lstrip().startswith("/")
+
+    def spell_names(self):
+        """Words that are right here: the user's own, and names of contacts and channels."""
+        names = " ".join([c["adv_name"] for c in self.mc.contacts.values()] + list(self.channels.values()))
+        self.speller.extra = {w.lower() for w in re.findall(r"[A-Za-z']{2,}", names)} | \
+            set(self.settings.get("spell_words", []))
+
+    def spell_fix(self, buf):
+        """F7: replace the misspelled word at or before the cursor (else the next one) by the
+        best suggestion; again: by the next suggestion, and finally the word as typed."""
+        text = buf.text
+        if self._spell_cycle and self._spell_cycle["text"] == text:
+            cyc = self._spell_cycle
+            cyc["i"] = (cyc["i"] + 1) % len(cyc["options"])
+        else:
+            self._spell_cycle = None
+            bad = self.speller.mistakes(text) if self.spell_active(text) else []
+            if not bad:
+                return
+            before = [b for b in bad if b[0] <= buf.cursor_position]
+            start, word = before[-1] if before else bad[0]
+            options = self.speller.suggest(word)
+            cyc = self._spell_cycle = {"start": start, "len": len(word), "word": word,
+                                       "options": options + [word], "i": 0}
+        new, start = cyc["options"][cyc["i"]], cyc["start"]
+        cursor = buf.cursor_position
+        buf.text = cyc["text"] = text[:start] + new + text[start + cyc["len"]:]
+        buf.cursor_position = cursor + len(new) - cyc["len"] if cursor >= start + cyc["len"] else start + len(new)
+        cyc["len"] = len(new)
+
+    def spell_hint(self):
+        """Toolbar text: the choices after F7, or that F7 has something to fix."""
+        try:
+            buf = get_app().current_buffer
+        except Exception:
+            return ""
+        cyc = self._spell_cycle
+        if cyc and cyc["text"] == buf.text:
+            if len(cyc["options"]) == 1:
+                return f"no suggestion for {escape(cyc['word'])}"
+            return "F7: " + " ".join(f"<b>[{escape(o)}]</b>" if i == cyc["i"] else escape(o)
+                                     for i, o in enumerate(cyc["options"]))
+        bad = self.speller.mistakes(buf.text, buf.cursor_position) if self.spell_active(buf.text) else []
+        return f"F7 fixes: {escape(bad[-1][1])}" if bad else ""
+
+    def cmd_spell(self, arg):
+        """/spell [on | off | add <word> | remove <word>]"""
+        words = arg.split()
+        own = self.settings.get("spell_words", [])
+        if words in (["on"], ["off"]):
+            self.settings["spell"] = words[0] == "on"
+        elif len(words) == 2 and words[0] == "add":
+            self.settings["spell_words"] = sorted(set(own) | {words[1].lower()})
+        elif len(words) == 2 and words[0] == "remove":
+            self.settings["spell_words"] = [w for w in own if w != words[1].lower()]
+        elif words:
+            info("usage: /spell [on | off | add <word> | remove <word>]")
+            return
+        if words:
+            save_settings(self.settings)
+            self.spell_names()
+        own = self.settings.get("spell_words", [])
+        if not self.speller.load():
+            info(f"{YELLOW}no word list on this computer, so no spell check (install the package wamerican)")
+            return
+        info(f"spell check {'on' if self.settings.get('spell', True) else 'off'}; F7 fixes an underlined word"
+             + (f"; your words: {', '.join(own)}" if own else ""))
+
     def rprompt_text(self):
         try:
             text = get_app().current_buffer.text
@@ -4825,6 +5189,9 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             parts.append("<ansiyellow>transcribing...</ansiyellow>")
         elif vs == "loading":
             parts.append("<ansiyellow>loading voice model...</ansiyellow>")
+        hint = self.spell_hint()
+        if hint:
+            parts.insert(1, f"<ansiyellow>{hint}</ansiyellow>")
         adm = self.admin_contact()
         if adm is not None:
             parts.append(f"<ansicyan>admin:{escape(adm['adv_name'])} ({escape(self.route(adm))})</ansicyan>")
@@ -4844,13 +5211,25 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
         parts.append("split:on" if self.split_fd is not None else f"show adverts:{escape(self.adverts)}")
         return HTML("  |  ".join(parts))
 
-    async def handle(self, line):
+    def held_as_command(self, line):
+        """True (and says so) for what looks like a command missing its "/". The same line
+        entered again straight away is meant as a message and goes out."""
+        words = line.split()
+        if line == self.held_line or len(words) > 4 or words[0].lower() not in COMMAND_WORDS:
+            return False
+        self.held_line = line
+        info(f"{YELLOW}not sent: did you mean /{words[0].lower()}{line[len(words[0]):]} ? "
+             "To send it as a message, enter it again (Up, Enter).")
+        return True
+
+    async def handle(self, line, typed=True):
         line = line.strip()
         if not line:
             if self.voice.state == "listening":
                 self.voice.stop()
             return True
         if line.startswith("/"):
+            self.held_line = None
             cmd, _, arg = line.partition(" ")
             arg = arg.strip()
             if cmd in ("/quit", "/q", "/exit"):
@@ -4869,8 +5248,7 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             elif cmd == "/back":
                 self.cmd_back()
             elif cmd == "/contacts":
-                for c in sorted(self.mc.contacts.values(), key=lambda c: c["adv_name"].lower()):
-                    print(f"   {c['adv_name']:<30} {DIM}{CONTACT_TYPES.get(c['type'], '?')}{RESET}")
+                self.show_contacts(arg)
             elif cmd == "/channels" and arg.strip():
                 await self.cmd_channels(arg)
             elif cmd == "/channels":
@@ -4954,6 +5332,10 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
                 await self.cmd_agc(arg.split()[1:])
             elif cmd == "/notify":
                 self.cmd_notify(arg)
+            elif cmd == "/spell":
+                self.cmd_spell(arg)
+            elif cmd == "/ack":
+                self.cmd_ack(arg)
             elif cmd == "/bot":
                 self.cmd_bot(arg)
             elif cmd == "/report":
@@ -4993,6 +5375,9 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
                 return True
             await self.send_admin(line)
             return True
+        if typed and self.held_as_command(line):
+            return True
+        self.held_line = None
         if self.target is None:
             info("pick a chat first: /to <name> or /ch <n>")
             return True
@@ -5531,10 +5916,17 @@ async def main():
             completer=ChatCompleter(chat),
             complete_while_typing=False,
             history=SafeFileHistory(HISTORY_FILE, chat),
+            lexer=spell_lexer(chat),
             rprompt=chat.rprompt_text,
             bottom_toolbar=chat.toolbar_text,
         )
+        @kb.add("f7")
+        def _(event):
+            chat.spell_names()
+            chat.spell_fix(event.current_buffer)
+
         chat.prompt_session = session
+        chat.spell_names()
         with patch_stdout(raw=True):
             while True:
                 try:

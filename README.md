@@ -40,6 +40,19 @@ pip install meshcore prompt_toolkit bleak        # faster-whisper too, for voice
 python3 meshchat.py
 ```
 
+## Window version (Linux and Windows)
+
+`meshchat_gui.py` is a window for the same chat, bot and log. Keep it next to `meshchat.py`,
+with Python 3.12 or newer:
+
+```
+pip install meshcore prompt_toolkit
+python3 meshchat_gui.py          # on Windows: py meshchat_gui.py
+```
+
+It asks for the serial port (for example `COM5` or `/dev/ttyACM0`) or the Bluetooth address
+of the companion. Quit the terminal version first: the radio takes one program at a time.
+
 ## Publishing a new version (maintainer)
 
 ```
