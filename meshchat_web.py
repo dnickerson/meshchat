@@ -254,6 +254,8 @@ class WebPage:
                 return "200 OK", "text/html", "<p>No map yet: use the map buttons.</p>", box
         if path == "/api/state":
             return self.reply(self.state())
+        if path == "/api/help":
+            return self.reply(self.chat.gui_help(web=True))
         if path == "/api/repeaters":
             chat = self.chat
             return self.reply({"nodes": [{"id": c["public_key"], "name": c["adv_name"], "kind": CONTACT_TYPES[c["type"]],
@@ -399,12 +401,17 @@ form{display:flex;gap:8px;padding:8px 12px;border-top:1px solid var(--line);alig
 #reps>div,#reps form{display:flex;flex-wrap:wrap;gap:8px;padding:8px;border:0}#reps select{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px;min-width:0}
 #node{flex:1}#reps h2{font-size:13px;margin:4px 8px 0;color:var(--dim)}#reps button:disabled{opacity:.5;cursor:default}#key{max-width:45%}#value{flex:1 1 140px}
 #out{flex:1;overflow:auto;margin:0;padding:10px;border-top:1px solid var(--line);font:13px/1.4 ui-monospace,monospace;white-space:pre;min-height:120px}
+#help{width:min(760px,94vw);max-height:88vh;padding:0;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink)}#help::backdrop{background:#0008}
+#help[open]{display:flex;flex-direction:column}#help>div:first-child{display:flex;align-items:center;padding:10px 16px;border-bottom:1px solid var(--line)}#help h1{font-size:18px;margin:0;flex:1}
+#help nav{display:flex;flex-direction:row;flex-wrap:wrap;gap:6px;padding:10px 16px;border:0;border-bottom:1px solid var(--line);flex:none}#help nav button{font-size:13px;padding:4px 10px}
+#helptext{overflow:auto;padding:0 16px 16px}#helptext h2{font-size:16px;margin:18px 0 6px}#helptext dl{display:grid;grid-template-columns:minmax(110px,170px) 1fr;gap:6px 14px;margin:0}#helptext dt{font-weight:600;overflow-wrap:anywhere}#helptext dd{margin:0}
+@media(max-width:600px){#helptext dl{display:block}#helptext dd{margin:0 0 9px}}
 @media(min-width:901px){#tabs [data-tab=list],#tabs [data-tab=chat]{display:none}body[data-right=map] #reps,body[data-right=reps] #map{display:none}}
-@media(max-width:900px){body{grid-template:auto 1fr/1fr}header{flex-wrap:wrap}nav,#chat,#map,#reps{display:none;border:0}#status{font-size:12px}
+@media(max-width:900px){body{grid-template:auto 1fr/1fr}header{flex-wrap:wrap}#tabs{order:9}nav,#chat,#map,#reps{display:none;border:0}#status{font-size:12px}
 body[data-tab=list] nav,body[data-tab=chat] #chat,body[data-tab=map] #map,body[data-tab=reps] #reps{display:flex}}
 </style></head><body data-tab="list" data-right="map">
 <header><strong id="me">meshchat</strong><span id="status">connecting...</span>
-<span id="tabs"><button data-tab="list">Chats</button><button data-tab="chat">Messages</button><button data-tab="map">Map</button><button data-tab="reps">Repeaters</button></span></header>
+<span id="tabs"><button data-tab="list">Chats</button><button data-tab="chat">Messages</button><button data-tab="map">Map</button><button data-tab="reps">Repeaters</button></span><button id="helpopen">Help</button></header>
 <nav><input id="search" type="search" placeholder="Search contacts" aria-label="Search contacts"><div id="list"></div></nav>
 <section id="chat"><div id="order"><button id="threads">Threads</button><button id="bytime">By time</button><span id="route"></span><button id="reset">Reset path</button></div>
 <div id="log" aria-live="polite"></div><div id="error" role="alert"></div>
@@ -418,6 +425,7 @@ body[data-tab=list] nav,body[data-tab=chat] #chat,body[data-tab=map] #map,body[d
 <form id="setting"><select id="key" aria-label="Setting"></select><input id="value" autocomplete="off" aria-label="New value"><button type="button" id="read">Read</button><button>Change</button></form>
 <form id="other"><input id="line" autocomplete="off" placeholder="Other repeater command" aria-label="Other repeater command"><button>Send</button></form>
 <pre id="out" aria-live="polite"></pre></section>
+<dialog id="help" aria-labelledby="helptitle"><div><h1 id="helptitle">Help</h1><button id="helpclose">Close</button></div><nav id="helplinks"></nav><div id="helptext"></div></dialog>
 <script nonce="__NONCE__">
 const $ = i => document.getElementById(i), body = document.body;
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
@@ -541,6 +549,17 @@ async function control(what) {
 $("read").onclick = () => control({line: "get " + $("key").value});
 $("setting").onsubmit = async e => { e.preventDefault(); const v = $("value").value.trim(); if (v && await control({line: `set ${$("key").value} ${v}`})) $("value").value = ""; };
 $("other").onsubmit = async e => { e.preventDefault(); const v = $("line").value.trim(); if (v && await control({line: v})) $("line").value = ""; };
+$("helpopen").onclick = async () => {
+  $("help").showModal(); if ($("helptext").children.length) return;
+  try {
+    for (const [title, rows] of await api("/api/help")) {
+      const h = el("h2", "", title), dl = el("dl"), b = el("button", "", title); b.onclick = () => h.scrollIntoView({block: "start"});
+      for (const [name, text] of rows) dl.append(el("dt", "", name), el("dd", "", text));
+      $("helplinks").append(b); $("helptext").append(h, dl);
+    }
+  } catch (e) { $("helptext").textContent = e.message; setTimeout(() => $("helptext").replaceChildren(), 3000); }
+};
+$("helpclose").onclick = () => $("help").close(); $("help").onclick = e => { if (e.target === $("help")) $("help").close(); };
 $("latest").onclick = () => map({route: ""}); $("everyone").onclick = () => map({});
 $("text").oninput = count; $("search").oninput = () => state && list();
 refresh(); setInterval(() => { if (!document.hidden) refresh(); }, 3000); document.onvisibilitychange = () => { if (!document.hidden) refresh(); };

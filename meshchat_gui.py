@@ -104,7 +104,7 @@ class App:
         self.root.geometry("960x620")
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.chat = None
-        self.panel = None
+        self.panel = self.help = None
         self.closing = False
         self.dirty = False
         self.buffers = {}          # target (None = Activity) -> lines with ANSI colours
@@ -123,10 +123,11 @@ class App:
         bar = ttk.Frame(self.root, padding=(6, 4))
         bar.pack(fill="x")
         for label, command in (("Advert", "/advert"), ("Advert (flood)", "/advert flood"),
-                               ("My public key", "/pubkey"), ("Help", "/help")):
+                               ("My public key", "/pubkey")):
             ttk.Button(bar, text=label, command=lambda c=command: self.run(c)).pack(side="left", padx=2)
         ttk.Button(bar, text="Repeaters", command=self.open_repeaters).pack(side="left", padx=2)
         ttk.Button(bar, text="Reset path", command=self.reset_path).pack(side="left", padx=2)
+        ttk.Button(bar, text="Help", command=self.open_help).pack(side="left", padx=2)
         self.status = ttk.Label(bar, text="not connected")
         self.status.pack(side="right")
 
@@ -203,6 +204,33 @@ class App:
         if self.panel is None:
             self.panel = RepeaterPanel(self)
         self.panel.open(contact or self.chat.current_dm_contact())
+
+    def open_help(self):
+        if not self.chat:
+            meshchat.info("help opens once the companion is connected")
+            return
+        if self.help and self.help.winfo_exists():
+            self.help.lift()
+            return
+        self.help = win = tk.Toplevel(self.root)
+        win.title("meshchat help")
+        win.geometry("720x600")
+        win.bind("<Escape>", lambda _: win.destroy())
+        view = tk.Text(win, wrap="word", padx=14, pady=8)
+        scroll = ttk.Scrollbar(win, command=view.yview)
+        scroll.pack(side="right", fill="y")
+        view.pack(side="left", fill="both", expand=True)
+        view.configure(yscrollcommand=scroll.set)
+        view.tag_configure("heading", font="TkHeadingFont", spacing1=14, spacing3=4, foreground="#1565c0")
+        view.tag_configure("name", font="TkHeadingFont", spacing1=4)
+        view.tag_configure("text", lmargin1=24, lmargin2=24)
+        for title, rows in self.chat.gui_help(web=False):
+            view.insert("end", self.safe(title) + "\n", "heading")
+            for name, text in rows:
+                view.insert("end", self.safe(name) + "\n", "name", self.safe(text) + "\n", "text")
+        view.insert("end", "All commands\n", "heading", "Type /help in the message box.\n", "text")
+        view.configure(state="disabled")
+        win.focus_set()
 
     def reset_path(self):
         """Forget the route to the person or room whose chat is open."""

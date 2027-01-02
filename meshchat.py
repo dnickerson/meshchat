@@ -4173,6 +4173,77 @@ class Chat:
             if not queue:
                 self._cli_capture.pop(key, None)
 
+    def gui_help(self, web):
+        """Help for the web page (web) or the window version: [(heading, [(name, text), ...])]."""
+        kept = ", ".join(self.kept_channels())
+        me = (self.mc.self_info or {}).get("name", "this companion")
+        both = lambda on_web, in_window: on_web if web else in_window
+        chats = [("Open a chat", "Click it in the list on the left. " + both(
+                     "A dot and bold text mean new messages.", "The number in brackets counts new messages.")),
+                 ("Find someone", "Type part of the name in Search contacts. Without a search, the list shows only "
+                                  "channels and people you have talked with."),
+                 ("Send", "Type in the box at the bottom and press Enter or Send. The counter shows how much of the "
+                          "longest possible message you have used; red means too long.")]
+        if web:
+            chats += [("Reply", "Click reply next to a message. It is sent as @[name] and your text, so people on "
+                                "other apps see whom you answer. Cancel or Esc stops it."),
+                      ("Threads / By time", "Threads puts answers under the message they belong to, newest activity at "
+                                            "the bottom. The mesh doesn't record what a message answers, so it goes by the "
+                                            "@[name]. By time is the plain list."),
+                      ("Commands", "Commands that start with / work only in meshchat itself, not on this page.")]
+        else:
+            chats += [("Find text", "Ctrl+F searches the open chat."),
+                      ("Activity", "The first line of the list: adverts, notices and the output of commands."),
+                      ("Commands", "Nearly all of meshchat's commands also work here, typed in the message box. "
+                                   "/help lists them; /help battery shows those about batteries.")]
+        path = [("Reset path", "Forgets the saved route to the person or room whose chat is open, for when messages stop "
+                               "arriving. Nothing is sent; your next message floods the mesh and finds a new route. It "
+                               "resets only your side: they reset theirs in their own app.")]
+        if web:
+            path += [("route", "Next to a message: draws the repeaters it came through on the map."),
+                     ("Map", "Latest route draws the newest message's path. All contacts shows everyone who shares a "
+                             "position.")]
+        repeaters = [
+            ("Open", both("Click Repeaters at the top and choose one. Those with a saved password come first.",
+                          "Click Repeaters at the top, or right-click a repeater in the list. You can type part of a name.")),
+            ("Status", "Battery, uptime, noise and signal."),
+            ("Neighbors", "Which repeaters it hears directly, and how well. Above 0 is good, below -10 is weak."),
+            ("Telemetry", "Battery, temperature, position and other sensors."),
+            ("Ping", "Whether it answers, how fast, and the route there and back."),
+            ("Details", "What your companion knows about it. Nothing is sent."),
+            ("Reset path", "Forgets your saved route to it."),
+            ("Passwords", both("Control needs the repeater's admin password. This page uses only saved ones: type "
+                               "/admin and the repeater's name in meshchat once to save it.",
+                               "Control needs the repeater's admin password. It asks once and saves it. Log in... "
+                               "replaces a saved password."))]
+        control = [
+            ("Send advert", "The repeater announces itself to the mesh."),
+            ("Sync clock / Clock", "Sets its clock from this computer, or shows it."),
+            ("Firmware", "Shows its version. A harmless way to test the password."),
+            ("GPS, GPS on, GPS off", "Shows or switches its GPS. Off saves battery."),
+            ("Reboot", "Restarts it. It doesn't answer this; check Status a minute later."),
+            ("Settings", "Choose one, press Read to see it, type a new value and press Change."),
+            ("Other command", "Any other repeater command, for example: get path.hash.mode"),
+            ("Be careful", "Changes ask first. A wrong radio, tx or repeat setting can cut a repeater off, so that "
+                           "only someone at the repeater can fix it."),
+            ("No answer", "Try again: weak links often miss one. After a change, Read the setting before repeating it.")]
+        altitude = [
+            ("1. GPS on", "It needs a fix, which can take several minutes."),
+            ("2. Ground height", "Once per repeater. Asks first, because it sends the position to the US Geological Survey."),
+            ("3. Altitude", "Feet above sea level, and above the ground. One reading is often off by 30 to 50 ft."),
+            ("4. GPS off", "Saves the battery. The saved ground height stays."),
+            ("If it is always off", "/altitude correction <feet>, typed in meshchat, is added to every reading.")]
+        out = [("Chats", chats), ("Paths" + (" and map" if web else ""), path), ("Repeaters: checks", repeaters),
+               ("Repeaters: control", control), ("How high is a repeater?", altitude)]
+        if kept:
+            out.append((f"Missed messages in {kept}", [
+                ("missed 5", f"Anyone who posts this in the channel, or sends it to {me}, privately gets the last 5 "
+                             f"messages (up to {self.MISSED_MOST})."),
+                ("missed", "Only the ones they haven't been sent yet."),
+                ("They need", f"{me} in their contacts, and can ask once every {self.MISSED_EVERY // 60} minutes. Messages "
+                              "are collected only while meshchat runs.")]))
+        return out
+
     # ---------- repeater panels (window version and web page) ----------
     PANEL_CHECKS = (("Status", "status"), ("Neighbors", "neighbors"), ("Telemetry", "telemetry"),
                     ("Ping", "ping"), ("Details", "details"), ("Altitude", "altitude"),
