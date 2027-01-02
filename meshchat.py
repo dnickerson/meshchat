@@ -4183,7 +4183,8 @@ class Chat:
                  ("Find someone", "Type part of the name in Search contacts. Without a search, the list shows only "
                                   "channels and people you have talked with."),
                  ("Send", "Type in the box at the bottom and press Enter or Send. The counter shows how much of the "
-                          "longest possible message you have used; red means too long.")]
+                          "longest possible message you have used; red means too long. The box grows as you type, "
+                          "so you can see the whole message. Pasted line breaks are sent as spaces.")]
         if web:
             chats += [("Reply", "Click reply next to a message. It is sent as @[name] and your text, so people on "
                                 "other apps see whom you answer. Cancel or Esc stops it."),

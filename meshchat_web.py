@@ -381,8 +381,8 @@ PAGE = r"""<!DOCTYPE html>
 body{display:grid;grid-template:auto 1fr/240px minmax(300px,1fr) minmax(300px,1.1fr);font:15px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
 header{grid-column:1/-1;display:flex;gap:10px;align-items:center;padding:8px 12px;border-bottom:1px solid var(--line);background:var(--side)}
 #status{color:var(--dim);flex:1}#status.off{color:var(--bad);font-weight:600}
-button,input{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 10px;min-width:0}
-button{cursor:pointer}button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+button,input,textarea{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px 10px;min-width:0}
+button{cursor:pointer}button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 #tabs{display:flex;gap:6px}#tabs button[aria-pressed=true]{background:var(--on)}nav{border-right:1px solid var(--line);background:var(--side);display:flex;flex-direction:column;min-height:0;padding:8px}
 #list{overflow:auto;flex:1;margin-top:8px}
 #list button{display:block;width:100%;text-align:left;border:0;background:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -395,8 +395,8 @@ button{cursor:pointer}button:focus-visible,input:focus-visible{outline:2px solid
 .replies{margin:0 0 7px 8px;padding-left:12px;border-left:3px solid var(--line)}.thread{margin-bottom:12px}.more{color:var(--dim);font-size:12px;margin-bottom:6px}
 #order{display:flex;gap:6px;padding:6px 12px;border-bottom:1px solid var(--line)}#order button{padding:3px 10px;font-size:13px}#order button[aria-pressed=true]{background:var(--on)}
 #order [hidden],#answer[hidden]{display:none}#route{flex:1;color:var(--dim);font-size:13px;align-self:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#answer{display:flex;gap:8px;align-items:center;padding:6px 12px 0;color:var(--dim);font-size:13px}#answer span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-form{display:flex;gap:8px;padding:8px 12px;border-top:1px solid var(--line);align-items:center}form input{flex:1}
-#count{color:var(--dim);font-size:12px;white-space:nowrap}#count.over{color:var(--bad);font-weight:700}#error{color:var(--bad);padding:0 14px 6px}#error:empty{display:none}
+form{display:flex;gap:8px;padding:8px 12px;border-top:1px solid var(--line);align-items:end}form input,form textarea{flex:1}#text{resize:none;max-height:40vh;overflow-y:auto}
+#count{color:var(--dim);font-size:12px;white-space:nowrap;align-self:center}#count.over{color:var(--bad);font-weight:700}#error{color:var(--bad);padding:0 14px 6px}#error:empty{display:none}
 #map,#reps{display:flex;flex-direction:column;border-left:1px solid var(--line);min-height:0;min-width:0}#map div{display:flex;gap:8px;padding:8px}iframe{flex:1;border:0;background:#fff}
 #reps>div,#reps form{display:flex;flex-wrap:wrap;gap:8px;padding:8px;border:0}#reps select{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:6px;min-width:0}
 #node{flex:1}#reps h2{font-size:13px;margin:4px 8px 0;color:var(--dim)}#reps button:disabled{opacity:.5;cursor:default}#key{max-width:45%}#value{flex:1 1 140px}
@@ -416,7 +416,7 @@ body[data-tab=list] nav,body[data-tab=chat] #chat,body[data-tab=map] #map,body[d
 <section id="chat"><div id="order"><button id="threads">Threads</button><button id="bytime">By time</button><span id="route"></span><button id="reset">Reset path</button></div>
 <div id="log" aria-live="polite"></div><div id="error" role="alert"></div>
 <div id="answer" hidden><span></span><button id="noanswer">Cancel</button></div>
-<form id="form"><input id="text" autocomplete="off" aria-label="Message"><span id="count"></span><button>Send</button></form></section>
+<form id="form"><textarea id="text" rows="1" autocomplete="off" enterkeyhint="send" aria-label="Message"></textarea><span id="count"></span><button>Send</button></form></section>
 <section id="map"><div><button id="latest">Latest route</button><button id="everyone">All contacts</button></div>
 <iframe title="Map" src="/map"></iframe></section>
 <section id="reps"><div><select id="node" aria-label="Repeater"></select></div>
@@ -435,7 +435,7 @@ const api = async (path, data) => {
   const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); return j; };
 const wide = matchMedia("(min-width:901px)");
 const pressed = () => document.querySelectorAll("#tabs button").forEach(b => b.setAttribute("aria-pressed", b.dataset.tab === (wide.matches ? body.dataset.right : body.dataset.tab)));
-const tab = t => { body.dataset.tab = t; if (t === "map" || t === "reps") body.dataset.right = t; pressed(); if (t === "reps") repeaters(); };
+const tab = t => { body.dataset.tab = t; if (t === "map" || t === "reps") body.dataset.right = t; pressed(); if (t === "reps") repeaters(); if (t === "chat") grow(); };
 wide.onchange = pressed;
 document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => tab(b.dataset.tab)); tab("list");
 const current = () => state && state.chats.find(c => c.id === open);
@@ -499,10 +499,13 @@ const order = t => { threads = t; localStorage.order = t ? "threads" : "time"; d
 $("threads").onclick = () => order(true); $("bytime").onclick = () => order(false);
 function answer() { const r = answering[open]; $("answer").hidden = !r; if (r) $("answer").firstElementChild.textContent = `Replying to ${r.name}: ${r.text}`; count(); }
 $("noanswer").onclick = () => { delete answering[open]; answer(); $("text").focus(); };
-$("text").onkeydown = e => { if (e.key === "Escape" && answering[open]) { delete answering[open]; answer(); } };
+$("text").onkeydown = e => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); $("form").requestSubmit(); } else if (e.key === "Escape" && answering[open]) { delete answering[open]; answer(); } };
 const whole = () => { const t = $("text").value.trim(), r = answering[open]; return t && r ? `@[${r.name}] ${t}` : t; };
+function grow() { const t = $("text"), log = $("log"), end = log.scrollHeight - log.scrollTop - log.clientHeight < 60;    // as tall as its text
+  t.style.height = "auto"; if (t.scrollHeight) t.style.height = t.scrollHeight + t.offsetHeight - t.clientHeight + "px"; if (end) log.scrollTop = log.scrollHeight; }
+window.onresize = grow;
 function count() { const c = current(), n = new TextEncoder().encode(whole()).length;
-  $("count").textContent = c && n ? `${n}/${c.max} B` : ""; $("count").className = c && n > c.max ? "over" : ""; }
+  $("count").textContent = c && n ? `${n}/${c.max} B` : ""; $("count").className = c && n > c.max ? "over" : ""; grow(); }
 async function refresh() {
   try {
     state = await api("/api/state");

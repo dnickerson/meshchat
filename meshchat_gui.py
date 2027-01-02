@@ -97,6 +97,49 @@ class GuiChat(Chat):
         await super()._notify(title, body)
 
 
+class MessageBox(tk.Text):
+    """A message entry that grows with its text, up to MOST lines. Enter sends."""
+    MOST = 8
+
+    def __init__(self, parent, changed, submit, recall):
+        super().__init__(parent, height=1, width=20, wrap="word", font="TkTextFont", padx=4, pady=3, undo=True)
+        self.changed = changed
+        self.bind("<<Modified>>", self.modified)
+        self.bind("<Configure>", lambda _: self.grow())
+        for key in ("<Return>", "<KP_Enter>"):
+            self.bind(key, lambda _: submit() or "break")
+        self.bind("<Tab>", lambda e: e.widget.tk_focusNext().focus_set() or "break")
+        # Up and Down recall sent lines, but inside a long text they first move through it
+        self.bind("<Up>", lambda _: recall(-1) if self.lines("1.0", "insert") == 0 else None)
+        self.bind("<Down>", lambda _: recall(1) if self.lines("insert", "end-1c") == 0 else None)
+
+    def lines(self, start, end):
+        """Line breaks on the screen between two places, wrapped lines included."""
+        n = self.count(start, end, "displaylines")
+        return (n[0] if isinstance(n, tuple) else n) or 0
+
+    def modified(self, _event):
+        if self.edit_modified():
+            self.edit_modified(False)
+            self.grow()
+            self.changed()
+
+    def grow(self):
+        want = min(self.MOST, self.lines("1.0", "end-1c") + 1)
+        if want != int(self.cget("height")):
+            self.configure(height=want)
+            self.see("insert")
+
+    def text(self):
+        return self.get("1.0", "end-1c")
+
+    def set(self, text):
+        self.delete("1.0", "end")
+        self.insert("1.0", text)
+        self.mark_set("insert", "end-1c")
+        self.see("insert")
+
+
 class App:
     def __init__(self):
         self.root = tk.Tk()
@@ -156,13 +199,8 @@ class App:
         send = ttk.Button(bottom, text="Send", command=self.submit)
         send.pack(side="right")
         self.count.pack(side="right", padx=4)
-        self.line = tk.StringVar()
-        self.line.trace_add("write", lambda *_: self.count_bytes())
-        self.entry = ttk.Entry(bottom, textvariable=self.line)
+        self.entry = MessageBox(bottom, self.count_bytes, self.submit, self.recall)
         self.entry.pack(side="left", fill="x", expand=True, padx=4)
-        self.entry.bind("<Return>", lambda _: self.submit())
-        self.entry.bind("<Up>", lambda _: self.recall(-1))
-        self.entry.bind("<Down>", lambda _: self.recall(1))
         self.view = tk.Text(right, wrap="word", state="disabled", padx=6, pady=4)
         self.view.pack(side="left", fill="both", expand=True)
         vscroll = ttk.Scrollbar(right, command=self.view.yview)
@@ -403,7 +441,7 @@ class App:
         self.entry.focus_set()
 
     def count_bytes(self):
-        text, chat = self.line.get(), self.chat
+        text, chat = self.entry.text(), self.chat
         if not chat or not text or text.startswith("/") or chat.admin_key or chat.target is None:
             self.count.configure(text="")
             return
@@ -412,9 +450,9 @@ class App:
 
     # ---------- input ----------
     def submit(self):
-        line = self.line.get().strip()
+        line = " ".join(self.entry.text().split("\n")).strip()      # pasted line breaks
         if line and self.chat:
-            self.line.set("")
+            self.entry.set("")
             if not line.startswith(("/admin ", "/room ")):      # may hold a password
                 self.sent.append(line)
             self.sent_at = len(self.sent)
@@ -422,8 +460,7 @@ class App:
 
     def recall(self, step):
         self.sent_at = max(0, min(len(self.sent), self.sent_at + step))
-        self.line.set(self.sent[self.sent_at] if self.sent_at < len(self.sent) else "")
-        self.entry.icursor("end")
+        self.entry.set(self.sent[self.sent_at] if self.sent_at < len(self.sent) else "")
         return "break"
 
     def run(self, line):
