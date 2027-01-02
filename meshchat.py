@@ -166,7 +166,9 @@ Walk-test bot (leave meshchat running at home, walk with another companion)
                      setting is saved.
   /ack on <place> | off   answer tests on #test with the meshkit.app route link MeshKit's
                      bot made for them, or "@[name] N hops to <place>" if it made none
-  /ack link on | off   off: always answer with N hops
+  /ack link on | mine [name] | off   mine: pass on only links whose route goes through your
+                     own repeaters, those whose names start with TT (or the name given);
+                     off: always answer with N hops
   /ack hops on | off   off: answer only with a link, and stay silent if there is none
   /bot off | add <contact> | remove <contact> | stats
                      Every test is also saved to walktest.csv (for a coverage map).
@@ -2929,6 +2931,8 @@ class Chat:
             while time.time() - began < wait and self.settings.get("ack_place"):
                 when, url, _ = self.meshkit_links.get(sender, (0, "", 0))
                 if when >= began - 2:
+                    if self.settings.get("ack_mine") and not self.through_mine(url):
+                        break                           # not our business: as if there were no link
                     link = f"@[{sender}] route to MeshKit Bot: {url}"
                     me = (self.mc.self_info or {}).get("name", "")
                     # our name travels in the same 160 bytes; a cut link would be useless
@@ -2956,6 +2960,28 @@ class Chat:
     MESHKIT_WAIT_HOPS = 30           # the same when "N hops" is sent without one: not too late
     MESHKIT_RE = re.compile(r"@\[(.+?)\] Heard you through (\d+) repeaters?\b.*?"
                             r"(https://meshkit\.app/p/[A-Za-z0-9_-]+)")
+
+    @staticmethod
+    def meshkit_hops(url):
+        """The repeater codes in a meshkit.app route link, or None if it isn't as expected:
+        a byte whose low half is the code size, two for the day, the codes, and four more."""
+        try:
+            data = url.rsplit("/", 1)[-1]
+            b = base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
+        except ValueError:
+            return None
+        size, codes = (b[0] & 15 if b else 0), b[3:-4]
+        if not 1 <= size <= 4 or len(b) < 7 or len(codes) % size:
+            return None
+        return [codes[i:i + size].hex() for i in range(0, len(codes), size)]
+
+    def through_mine(self, url):
+        """True if the route in this link passes one of our own repeaters (/ack link mine). A
+        one-byte code fits too many repeaters to count."""
+        prefix = self.settings.get("ack_mine", "").lower()
+        keys = [c["public_key"] for c in [*self.mc.contacts.values(), *self.heard_nodes().values()]
+                if c.get("type") in (2, 3) and c["adv_name"].lower().startswith(prefix)]
+        return any(len(h) >= 4 and k.startswith(h) for h in self.meshkit_hops(url) or [] for k in keys)
 
     def note_meshkit(self, ch, sender, body):
         """Remember the link if this is MeshKit Bot's answer to someone's test."""
@@ -3002,7 +3028,7 @@ class Chat:
         return head + hint
 
     def cmd_ack(self, arg):
-        """/ack [on <place> | off | link on|off | hops on|off]"""
+        """/ack [on <place> | off | link on|mine [name]|off | hops on|off]"""
         words = arg.split()
         sub = words[0].lower() if words else ""
         if sub == "on" and len(words) > 1:
@@ -3011,11 +3037,16 @@ class Chat:
         elif sub == "off":
             self.settings.pop("ack_place", None)
             save_settings(self.settings)
+        elif sub == "link" and len(words) in (2, 3) and words[1].lower() == "mine":
+            self.settings["ack_link"], self.settings["ack_mine"] = True, words[2] if len(words) == 3 else "TT"
+            save_settings(self.settings)
         elif sub in ("link", "hops") and len(words) == 2 and words[1].lower() in ("on", "off"):
             self.settings[f"ack_{sub}"] = words[1].lower() == "on"
+            if sub == "link":
+                self.settings.pop("ack_mine", None)
             save_settings(self.settings)
         elif sub:
-            info("usage: /ack on <place> | off | link on|off | hops on|off")
+            info("usage: /ack on <place> | off | link on|mine [name]|off | hops on|off")
             return
         place = self.settings.get("ack_place")
         link, hops = self.settings.get("ack_link", True), self.settings.get("ack_hops", True)
@@ -3029,6 +3060,8 @@ class Chat:
                  f"if MeshKit doesn't answer them within {self.MESHKIT_WAIT_HOPS} s")
         else:
             info(f"#test replies ON: @[sender] N hops to {place}")
+        if place and link and self.settings.get("ack_mine"):
+            info(f"only links whose route goes through a repeater named {self.settings['ack_mine']}...")
 
     # ---------- /channels keep: catch-up for people who missed channel messages ----------
     KEEP_COUNT = 50                  # messages kept per channel
@@ -4239,6 +4272,16 @@ class Chat:
             ("If it is always off", "/altitude correction <feet>, typed in meshchat, is added to every reading.")]
         out = [("Chats", chats), ("Paths" + (" and map" if web else ""), path), ("Repeaters: checks", repeaters),
                ("Repeaters: control", control), ("How high is a repeater?", altitude)]
+        out.append(("Automatic replies in #test", [
+            ("What it does", "When someone posts a test in #test, meshchat can pass on the route link that MeshKit Bot "
+                             "makes for them. Now: " + (
+                                 "off." if not self.settings.get("ack_place") or not self.settings.get("ack_link", True)
+                                 else f"only routes through repeaters named {self.settings['ack_mine']}..."
+                                 if self.settings.get("ack_mine") else "every link.")),
+            ("/ack link mine", "Only links whose route goes through your own repeaters (names that start with TT; another "
+                               "start: /ack link mine <name>). Typed in meshchat, like the next two."),
+            ("/ack link on", "Every link MeshKit Bot makes."),
+            ("/ack off", "No replies in #test.")]))
         if kept:
             out.append((f"Missed messages in {kept}", [
                 ("missed 5", f"Anyone who posts this in the channel, or sends it to {me}, privately gets the last 5 "
