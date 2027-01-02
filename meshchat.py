@@ -90,7 +90,8 @@ Repeaters and rooms
                      charging or draining now, plus the same day/night figures)
   /trend [name] post [room]   ...and post it to TTRoom (asks first)
   /map route [name]  the path of the latest message (from that name) drawn on the map,
-                     with its repeaters in order
+                     with its repeaters in order. Repeaters that aren't in your contacts
+                     are named from the adverts in the chat log
   /map web [on | off]   meshchat as a web page: chats and the map, for your other
                      devices (only ones with your own Tailscale login; saved).
                      Its Repeaters tab checks and controls repeaters
@@ -4201,7 +4202,9 @@ class Chat:
                                "arriving. Nothing is sent; your next message floods the mesh and finds a new route. It "
                                "resets only your side: they reset theirs in their own app.")]
         if web:
-            path += [("route", "Next to a message: draws the repeaters it came through on the map."),
+            path += [("route", "Next to a message: draws the repeaters it came through on the map. Repeaters that aren't in "
+                               "your contacts are named from adverts heard earlier, so a full contact list doesn't "
+                               "matter. One that shows only a code, such as 0ffb, hasn't been heard advertising yet."),
                      ("Map", "Latest route draws the newest message's path. All contacts shows everyone who shares a "
                              "position.")]
         repeaters = [
@@ -5338,12 +5341,31 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             pass
         return found or partly
 
-    def place_hops(self, hops, end):
+    LOGGED_NODE = re.compile(r"(\S+ \S+)  STAT node +(.*): (\w+), key ([0-9a-f]{64}), pos (?:none|(-?[\d.]+),(-?[\d.]+)), ")
+
+    def heard_nodes(self):
+        """{key: node} of everyone whose advert is in the log but who isn't in the contacts (the
+        companion holds only so many), like contacts, with "logged": when that was."""
+        kinds, out = {v: k for k, v in CONTACT_TYPES.items()}, {}
+        try:
+            with open_log(self.log_file or DEFAULT_LOG_FILE) as f:
+                for line in f:
+                    mt = self.LOGGED_NODE.match(line) if " STAT node " in line else None
+                    if mt and mt[4] not in self.mc.contacts:
+                        out[mt[4]] = {"public_key": mt[4], "adv_name": mt[2], "type": kinds.get(mt[3]), "logged": mt[1],
+                                      "adv_lat": float(mt[5] or 0), "adv_lon": float(mt[6] or 0)}
+        except (OSError, ValueError):
+            pass
+        return out
+
+    def place_hops(self, hops, end, heard=None):
         """[(code, contact or None, sure, names)] for a path. A code several repeaters share is
-        given to the one nearest the next known point (`end`: this companion's position)."""
+        given to the one nearest the next known point (`end`: this companion's position).
+        heard: more nodes to look among (heard_nodes)."""
         out, at = [], end
+        nodes = {**(heard or {}), **self.mc.contacts}
         for h in reversed(hops):
-            cands = [c for c in self.mc.contacts.values()
+            cands = [c for c in nodes.values()
                      if c["public_key"].startswith(h) and c.get("type") in (2, 3)]
             placed = [c for c in cands if self.has_loc(c)]
             best = None
@@ -5371,12 +5393,16 @@ if (D.missing.length) lg.append(el("div", "missing", "no position: " + D.missing
             if pos and key not in {n["key"] for n in nodes}:
                 nodes.append({"key": key, "name": name_, "kind": kind, "lat": pos[0], "lon": pos[1]})
         pos = lambda c: (c["adv_lat"], c["adv_lon"]) if c and self.has_loc(c) else None
-        senders = [c for c in self.mc.contacts.values() if c["adv_name"] == r["who"] and c.get("type") == 1]
+        heard = self.heard_nodes()
+        senders = [c for c in self.mc.contacts.values() if c["adv_name"] == r["who"] and c.get("type") == 1] or \
+            [c for c in heard.values() if c["adv_name"] == r["who"] and c.get("type") == 1]
         src = pos(senders[0]) if len(senders) == 1 else None
         add(r["who"], "companion", src, "from", note="sender" + ("" if src else ", position not known"))
-        for code, c, sure, names in self.place_hops(r["hops"], here):
+        for code, c, sure, names in self.place_hops(r["hops"], here, heard):
             label = c["adv_name"] if c else names[0] if len(names) == 1 else code
-            note = code + ("" if c else ", position not known" if names else ", not in your contacts")
+            note = code + ("" if c else ", position not known" if names else ", no advert heard from it yet")
+            if c and c.get("logged"):
+                note += f", not in your contacts; advert of {c['logged'][5:16]}"
             others = [n for n in names if n != label]
             if names and not sure:
                 note += ", a guess" + (f": could be {', '.join(others[:3])}" if others else "")
