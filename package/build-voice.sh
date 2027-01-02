@@ -13,12 +13,14 @@ NAME=meshchat-voice
 if [ ! -x "$VENV/bin/python" ]; then
     python3 -m venv "$VENV"
     "$VENV/bin/pip" install --quiet --upgrade pip
-    "$VENV/bin/pip" install --quiet meshcore prompt_toolkit bleak faster-whisper pyinstaller
+    "$VENV/bin/pip" install --quiet meshcore prompt_toolkit bleak paho-mqtt faster-whisper pyinstaller
 fi
+"$VENV/bin/python" -c "import paho.mqtt" 2>/dev/null || "$VENV/bin/pip" install --quiet paho-mqtt
 
 rm -rf "$WORK" "$OUT/$NAME"
 mkdir -p "$WORK" "$OUT/$NAME"
 sed 's/^DEFAULT_ADDRESS = .*/DEFAULT_ADDRESS = ""/' "$SRC" > "$WORK/meshchat.py"
+cp "$HERE/../meshchat_web.py" "$WORK/"
 
 "$VENV/bin/pyinstaller" --onedir --name meshchat --clean --noconfirm \
     --collect-submodules meshcore --collect-submodules bleak --collect-submodules dbus_fast \

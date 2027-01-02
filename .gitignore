@@ -4,6 +4,8 @@
 !/.gitignore
 !/README.md
 !/meshchat.py
+!/meshchat_gui.py
+!/meshchat_web.py
 !/package/
 /package/*
 !/package/*.sh
